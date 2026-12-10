@@ -938,6 +938,26 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
+uint32_t RenderForwardClustered::_compute_instance_depth_layer(bool p_is_shadow_pass, const RenderSceneDataRD *p_scene_data, const Plane &p_near_plane, float p_z_max, GeometryInstanceForwardClustered *p_inst) {
+	if (p_is_shadow_pass) {
+		return 0;
+	}
+
+	Vector3 center = p_inst->transform.origin;
+	if (p_scene_data->cam_orthogonal) {
+		if (p_inst->use_aabb_center) {
+			center = p_inst->transformed_aabb.get_support(-p_near_plane.normal);
+		}
+		p_inst->depth = p_near_plane.distance_to(center) - p_inst->sorting_offset;
+	} else {
+		if (p_inst->use_aabb_center) {
+			center = p_inst->transformed_aabb.position + (p_inst->transformed_aabb.size * 0.5);
+		}
+		p_inst->depth = p_scene_data->cam_transform.origin.distance_to(center) - p_inst->sorting_offset;
+	}
+	return CLAMP(int(p_inst->depth * 16 / p_z_max), 0, 15);
+}
+
 void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint64_t frame = RSG::rasterizer->get_frame_number();
@@ -970,22 +990,12 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 	//fill list
 
+	const bool shadow_pass = _is_shadow_pass_mode(p_pass_mode);
+
 	for (int i = 0; i < (int)p_render_data->instances->size(); i++) {
 		GeometryInstanceForwardClustered *inst = static_cast<GeometryInstanceForwardClustered *>((*p_render_data->instances)[i]);
 
-		Vector3 center = inst->transform.origin;
-		if (p_render_data->scene_data->cam_orthogonal) {
-			if (inst->use_aabb_center) {
-				center = inst->transformed_aabb.get_support(-near_plane.normal);
-			}
-			inst->depth = near_plane.distance_to(center) - inst->sorting_offset;
-		} else {
-			if (inst->use_aabb_center) {
-				center = inst->transformed_aabb.position + (inst->transformed_aabb.size * 0.5);
-			}
-			inst->depth = p_render_data->scene_data->cam_transform.origin.distance_to(center) - inst->sorting_offset;
-		}
-		uint32_t depth_layer = CLAMP(int(inst->depth * 16 / z_max), 0, 15);
+		uint32_t depth_layer = _compute_instance_depth_layer(shadow_pass, p_render_data->scene_data, near_plane, z_max, inst);
 
 		uint32_t flags = inst->base_flags; //fill flags if appropriate
 
@@ -5062,7 +5072,7 @@ RenderGeometryInstance *RenderForwardClustered::geometry_instance_create(RID p_b
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) {
-	uint64_t frame = RSG::rasterizer->get_frame_number();
+	uint64_t frame = RSG::rasterizer->get_pending_frame_number();
 	if (frame != prev_transform_change_frame) {
 		prev_transform = transform;
 		prev_transform_change_frame = frame;
