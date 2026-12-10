@@ -277,6 +277,7 @@
 /modules/texture_streaming/                   @godotengine/rendering
 /modules/texture_streaming/**/*.py            @godotengine/rendering @godotengine/buildsystem
 /modules/texture_streaming/**/SCsub           @godotengine/rendering @godotengine/buildsystem
+/modules/texture_streaming/tests/             @godotengine/rendering @godotengine/tests
 /modules/vhacd/                               @godotengine/rendering
 /modules/vhacd/**/*.py                        @godotengine/rendering @godotengine/buildsystem
 /modules/vhacd/**/SCsub                       @godotengine/rendering @godotengine/buildsystem
