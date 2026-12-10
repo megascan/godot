@@ -73,6 +73,7 @@
 #endif
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -1038,25 +1039,14 @@ Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handl
 	bool using_temp_file = false;
 
 	if (p_data != nullptr && p_data->generate_temp_files) {
-		uint64_t counter = 0;
-		{
-			MutexLock lock(temp_libraries_mutex);
-			counter = ++temp_library_counter;
+		String temp_path;
+		Error copy_err = _copy_to_temp_library(path, temp_path);
+		if (copy_err != OK) {
+			p_library_handle = nullptr;
+			ERR_FAIL_V_MSG(ERR_CANT_CREATE, vformat("Can't create temporary copy of dynamic library '%s' (error %d).", path, copy_err));
 		}
-		// Copy the library to a hidden sibling file in the same directory so
-		// overwriting the original in place does not cause SIGBUS and $ORIGIN
-		// RPATH resolution and sibling dependencies continue to work.
-		String temp_path = path.get_base_dir().path_join(vformat(".%s.~%d_%s", path.get_file(), get_process_id(), String::num_uint64(counter)));
-		Error copy_err = DirAccess::copy_absolute(path, temp_path);
-		if (copy_err == OK) {
-			load_path = temp_path;
-			using_temp_file = true;
-		} else {
-			if (FileAccess::exists(temp_path)) {
-				DirAccess::remove_absolute(temp_path);
-			}
-			WARN_PRINT(vformat("Failed to copy dynamic library '%s' to temporary file '%s' (error %d); loading original library directly.", path, temp_path, copy_err));
-		}
+		load_path = temp_path;
+		using_temp_file = true;
 	}
 
 	p_library_handle = dlopen(load_path.utf8().get_data(), GODOT_DLOPEN_MODE);
@@ -1077,6 +1067,77 @@ Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handl
 		temp_libraries[p_library_handle] = load_path;
 	}
 
+	return OK;
+}
+
+Error OS_Unix::_copy_to_temp_library(const String &p_source_path, String &r_temp_path) {
+	// Create an exclusive hidden sibling file in the same directory so
+	// overwriting the original in place does not cause SIGBUS, stale files
+	// cannot be overwritten on PID reuse, and $ORIGIN RPATH resolution and
+	// sibling dependencies continue to work.
+	String temp_template = p_source_path.get_base_dir().path_join(vformat(".%s.~XXXXXX", p_source_path.get_file()));
+	CharString temp_path_utf8 = temp_template.utf8();
+
+	int dst_fd = mkstemp(temp_path_utf8.ptrw());
+	if (dst_fd == -1) {
+		return ERR_CANT_CREATE;
+	}
+
+	int src_fd = ::open(p_source_path.utf8().get_data(), O_RDONLY);
+	if (src_fd == -1) {
+		::close(dst_fd);
+		::unlink(temp_path_utf8.get_data());
+		return ERR_FILE_CANT_OPEN;
+	}
+
+	struct stat src_stat = {};
+	if (fstat(src_fd, &src_stat) == 0) {
+		fchmod(dst_fd, (src_stat.st_mode & 0700) | 0600);
+	}
+
+	uint8_t buffer[16384];
+	Error copy_err = OK;
+	while (true) {
+		ssize_t bytes_read = ::read(src_fd, buffer, sizeof(buffer));
+		if (bytes_read == 0) {
+			break;
+		}
+		if (bytes_read < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			copy_err = ERR_FILE_CANT_READ;
+			break;
+		}
+
+		ssize_t bytes_written_total = 0;
+		while (bytes_written_total < bytes_read) {
+			ssize_t bytes_written = ::write(dst_fd, buffer + bytes_written_total, bytes_read - bytes_written_total);
+			if (bytes_written < 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				copy_err = ERR_FILE_CANT_WRITE;
+				break;
+			}
+			bytes_written_total += bytes_written;
+		}
+		if (copy_err != OK) {
+			break;
+		}
+	}
+
+	::close(src_fd);
+	if (::close(dst_fd) != 0 && copy_err == OK) {
+		copy_err = ERR_FILE_CANT_WRITE;
+	}
+
+	if (copy_err != OK) {
+		::unlink(temp_path_utf8.get_data());
+		return copy_err;
+	}
+
+	r_temp_path = String::utf8(temp_path_utf8.get_data());
 	return OK;
 }
 

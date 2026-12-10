@@ -38,6 +38,9 @@ TEST_FORCE_LINK(test_os)
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "tests/test_utils.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace TestOS {
@@ -317,7 +320,66 @@ TEST_CASE("[OS] Dynamic library temp files on Linux") {
 			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
 		}
 
-		// 2b. generate_temp_files = true should copy to a hidden sibling file,
+		// 2b. Read-only directory with generate_temp_files = true must fail safely
+		// instead of falling back to dlopen on the original library.
+		if (geteuid() != 0) {
+			String ro_dir = test_dir.path_join("readonly_dir");
+			REQUIRE_EQ(DirAccess::make_dir_recursive_absolute(ro_dir), OK);
+			String ro_lib_path = ro_dir.path_join(lib_filename);
+			REQUIRE_EQ(DirAccess::copy_absolute(lib_path, ro_lib_path), OK);
+			REQUIRE_EQ(::chmod(ro_dir.utf8().get_data(), 0555), 0);
+
+			void *handle = nullptr;
+			String resolved_path;
+			OS::GDExtensionData data;
+			data.r_resolved_path = &resolved_path;
+			data.generate_temp_files = true;
+
+			ERR_PRINT_OFF;
+			Error err = OS::get_singleton()->open_dynamic_library(ro_lib_path, handle, &data);
+			ERR_PRINT_ON;
+
+			CHECK_EQ(err, ERR_CANT_CREATE);
+			CHECK_EQ(handle, nullptr);
+			CHECK(resolved_path.is_empty());
+			CHECK(_find_temp_library_files(ro_dir, lib_filename).is_empty());
+
+			REQUIRE_EQ(::chmod(ro_dir.utf8().get_data(), 0755), 0);
+			DirAccess::remove_absolute(ro_lib_path);
+			DirAccess::remove_absolute(ro_dir);
+		}
+
+		// 2c. Exclusive temp creation must not overwrite or remove pre-existing stale files.
+		{
+			String stale_path = test_dir.path_join(vformat(".%s.~%d_1", lib_filename, OS::get_singleton()->get_process_id()));
+			{
+				Ref<FileAccess> f = FileAccess::open(stale_path, FileAccess::WRITE);
+				REQUIRE(f.is_valid());
+				f->store_string("stale-temp-file");
+			}
+
+			void *handle = nullptr;
+			String resolved_path;
+			OS::GDExtensionData data;
+			data.r_resolved_path = &resolved_path;
+			data.generate_temp_files = true;
+
+			REQUIRE_EQ(OS::get_singleton()->open_dynamic_library(lib_path, handle, &data), OK);
+			REQUIRE_NE(handle, nullptr);
+			CHECK_EQ(resolved_path, lib_path);
+			CHECK_EQ(_find_temp_library_files(test_dir, lib_filename).size(), 2);
+			CHECK_EQ(FileAccess::get_file_as_string(stale_path), "stale-temp-file");
+
+			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
+			Vector<String> remaining = _find_temp_library_files(test_dir, lib_filename);
+			CHECK_EQ(remaining.size(), 1);
+			CHECK_EQ(remaining[0], stale_path);
+			CHECK_EQ(FileAccess::get_file_as_string(stale_path), "stale-temp-file");
+
+			DirAccess::remove_absolute(stale_path);
+		}
+
+		// 2d. generate_temp_files = true should copy to a hidden sibling file,
 		// keep r_resolved_path pointing to the original file, survive truncating
 		// the original file in place, and remove the temp file on close.
 		{

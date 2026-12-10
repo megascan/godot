@@ -59,8 +59,8 @@ class OS_Unix : public OS {
 
 	HashMap<void *, String> temp_libraries;
 	Mutex temp_libraries_mutex;
-	uint64_t temp_library_counter = 0;
 
+	static Error _copy_to_temp_library(const String &p_source_path, String &r_temp_path);
 	void _remove_temp_library(void *p_library_handle);
 
 #if defined(__GLIBC__) || defined(WEB_ENABLED)
