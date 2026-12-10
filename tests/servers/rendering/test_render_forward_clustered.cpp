@@ -34,7 +34,9 @@ TEST_FORCE_LINK(test_render_forward_clustered)
 
 #ifdef FORWARD_RD_ENABLED
 
+#include "core/templates/sort_array.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 
 namespace RendererSceneRenderImplementation {
 
@@ -319,6 +321,211 @@ TEST_CASE("[RenderForwardClustered] Shadow auto-batching preserves mirror and no
 
 	// Instances 0 and 1 merge (1 call), instance 2 is mirrored (+1), instance 3 is MultiMesh (+1) => 3 calls.
 	CHECK_EQ(draw_calls, 3u);
+}
+
+} // namespace TestRenderForwardClustered
+
+namespace RendererRD {
+
+struct TextureStorageTestHelper {
+	using DecalInstanceSort = TextureStorage::DecalInstanceSort;
+
+	static uint32_t find_msb(uint32_t p_mask) {
+		uint32_t bit = 31;
+		while ((p_mask & (1u << bit)) == 0) {
+			bit--;
+		}
+		return bit;
+	}
+
+	// Mirrors cluster_get_item_range() in scene_forward_clustered.glsl.
+	static void cluster_get_item_range(uint32_t p_item_min, uint32_t p_item_max, uint32_t &r_item_from, uint32_t &r_item_to) {
+		r_item_from = p_item_min >> 5;
+		r_item_to = (p_item_max == 0) ? 0u : ((p_item_max - 1u) >> 5) + 1u;
+	}
+
+	// Mirrors cluster_get_range_clip_mask() in scene_forward_clustered.glsl.
+	static uint32_t cluster_get_range_clip_mask(uint32_t p_word_index, uint32_t p_z_min, uint32_t p_z_max) {
+		int local_min = CLAMP(int(p_z_min) - int(p_word_index) * 32, 0, 31);
+		int mask_width = MIN(int(p_z_max) - int(p_z_min), 32 - local_min);
+		if (mask_width <= 0) {
+			return 0u;
+		}
+		uint32_t bits = (mask_width >= 32) ? 0xFFFFFFFFu : ((1u << mask_width) - 1u);
+		return bits << local_min;
+	}
+
+	// Mirrors the descending decal cluster word loop and findMSB bit loop in scene_forward_clustered.glsl.
+	static LocalVector<uint32_t> traverse_decal_cluster_words_descending(
+			const LocalVector<uint32_t> &p_cluster_words,
+			uint32_t p_item_min,
+			uint32_t p_item_max,
+			uint32_t p_item_from,
+			uint32_t p_item_to) {
+		LocalVector<uint32_t> visited;
+		for (uint32_t i = p_item_to; i > p_item_from;) {
+			i--;
+			uint32_t mask = p_cluster_words[i];
+			mask &= cluster_get_range_clip_mask(i, p_item_min, p_item_max);
+			while (mask != 0) {
+				uint32_t bit = find_msb(mask);
+				mask &= ~(1u << bit);
+				visited.push_back(32u * i + bit);
+			}
+		}
+		return visited;
+	}
+};
+
+} // namespace RendererRD
+
+namespace TestRenderForwardClustered {
+
+using DecalHelper = RendererRD::TextureStorageTestHelper;
+using DecalInstanceSort = DecalHelper::DecalInstanceSort;
+
+TEST_CASE("[RenderForwardClustered] Decal cluster descending word traversal preserves back-to-front order across 1, 2, and 5 words") {
+	struct DecalBudgetCase {
+		const char *name;
+		uint32_t decal_count;
+		uint32_t expected_words;
+	};
+
+	const DecalBudgetCase cases[] = {
+		{ "single_word_16_decals", 16u, 1u },
+		{ "two_words_48_decals", 48u, 2u },
+		{ "five_words_132_decals", 132u, 5u },
+	};
+
+	for (const DecalBudgetCase &tc : cases) {
+		SUBCASE(tc.name) {
+			LocalVector<DecalInstanceSort> sorted_decals;
+			sorted_decals.resize(tc.decal_count);
+
+			// Populate depths in scrambled order (including sorting_offset shifts) and sort with DecalInstanceSort::operator<.
+			for (uint32_t i = 0; i < tc.decal_count; i++) {
+				uint32_t scrambled = (i * 37u + 13u) % tc.decal_count;
+				float distance = 10.0f + float(scrambled) * 0.5f;
+				float sorting_offset = (scrambled % 4u == 0u) ? 0.1f : 0.0f;
+				sorted_decals[i].depth = distance - sorting_offset;
+				sorted_decals[i].decal_instance = nullptr;
+				sorted_decals[i].decal = nullptr;
+			}
+
+			SortArray<DecalInstanceSort> sort_array;
+			sort_array.sort(sorted_decals.ptr(), sorted_decals.size());
+
+			// Verify CPU sort places nearest decal at index 0 and farthest at decal_count - 1.
+			for (uint32_t i = 1; i < tc.decal_count; i++) {
+				CHECK(sorted_decals[i - 1].depth <= sorted_decals[i].depth);
+			}
+
+			uint32_t item_from = 0;
+			uint32_t item_to = 0;
+			DecalHelper::cluster_get_item_range(0u, tc.decal_count, item_from, item_to);
+			CHECK_EQ(item_from, 0u);
+			CHECK_EQ(item_to, tc.expected_words);
+
+			LocalVector<uint32_t> cluster_words;
+			cluster_words.resize(item_to);
+			for (uint32_t w = 0; w < item_to; w++) {
+				cluster_words[w] = 0u;
+			}
+			for (uint32_t idx = 0; idx < tc.decal_count; idx++) {
+				cluster_words[idx >> 5] |= (1u << (idx & 31u));
+			}
+
+			LocalVector<uint32_t> visited = DecalHelper::traverse_decal_cluster_words_descending(
+					cluster_words, 0u, tc.decal_count, item_from, item_to);
+
+			REQUIRE_EQ(visited.size(), tc.decal_count);
+
+			uint32_t last_blended_index = UINT32_MAX;
+			for (uint32_t step = 0; step < visited.size(); step++) {
+				uint32_t expected_index = tc.decal_count - 1u - step;
+				CHECK_EQ(visited[step], expected_index);
+				if (step > 0) {
+					CHECK(sorted_decals[visited[step - 1]].depth >= sorted_decals[visited[step]].depth);
+				}
+				// Painter's blending overwrites previous albedo with later decals in the loop.
+				last_blended_index = visited[step];
+			}
+
+			// Nearest decal (index 0) must be blended last so it remains on top.
+			CHECK_EQ(last_blended_index, 0u);
+		}
+	}
+}
+
+TEST_CASE("[RenderForwardClustered] Decal cluster descending word traversal handles empty and partial slices without underflow") {
+	SUBCASE("empty_cluster_slice_zero_range") {
+		uint32_t item_from = 99u;
+		uint32_t item_to = 99u;
+		DecalHelper::cluster_get_item_range(0u, 0u, item_from, item_to);
+		CHECK_EQ(item_from, 0u);
+		CHECK_EQ(item_to, 0u);
+
+		// Empty buffer ensures loop does not index or underflow uint32_t when item_from == 0 and item_to == 0.
+		LocalVector<uint32_t> empty_words;
+		LocalVector<uint32_t> visited = DecalHelper::traverse_decal_cluster_words_descending(
+				empty_words, 0u, 0u, item_from, item_to);
+		CHECK(visited.is_empty());
+	}
+
+	SUBCASE("inactive_lane_masked_out_under_subgroup_broadcast") {
+		LocalVector<uint32_t> cluster_words;
+		cluster_words.resize(5);
+		for (uint32_t w = 0; w < 5u; w++) {
+			cluster_words[w] = 0xFFFFFFFFu;
+		}
+
+		// Lane has empty range [0, 0) while subgroup broadcast spans words [0, 5).
+		LocalVector<uint32_t> visited = DecalHelper::traverse_decal_cluster_words_descending(
+				cluster_words, 0u, 0u, 0u, 5u);
+		CHECK(visited.is_empty());
+	}
+
+	SUBCASE("single_decal_at_index_zero") {
+		uint32_t item_from = 0u;
+		uint32_t item_to = 0u;
+		DecalHelper::cluster_get_item_range(0u, 1u, item_from, item_to);
+		CHECK_EQ(item_from, 0u);
+		CHECK_EQ(item_to, 1u);
+
+		LocalVector<uint32_t> cluster_words;
+		cluster_words.push_back(1u);
+		LocalVector<uint32_t> visited = DecalHelper::traverse_decal_cluster_words_descending(
+				cluster_words, 0u, 1u, item_from, item_to);
+		REQUIRE_EQ(visited.size(), 1u);
+		CHECK_EQ(visited[0], 0u);
+	}
+
+	SUBCASE("partial_nonzero_item_from_slice") {
+		constexpr uint32_t item_min = 35u;
+		constexpr uint32_t item_max = 100u;
+		uint32_t item_from = 0u;
+		uint32_t item_to = 0u;
+		DecalHelper::cluster_get_item_range(item_min, item_max, item_from, item_to);
+		CHECK_EQ(item_from, 1u);
+		CHECK_EQ(item_to, 4u);
+
+		LocalVector<uint32_t> cluster_words;
+		cluster_words.resize(item_to);
+		for (uint32_t w = 0; w < item_to; w++) {
+			cluster_words[w] = 0u;
+		}
+		// Mark decals across [0, 100) including word 0 to verify word 0 is skipped and [35, 100) descends cleanly.
+		for (uint32_t idx = 0; idx < item_max; idx++) {
+			cluster_words[idx >> 5] |= (1u << (idx & 31u));
+		}
+
+		LocalVector<uint32_t> visited = DecalHelper::traverse_decal_cluster_words_descending(
+				cluster_words, item_min, item_max, item_from, item_to);
+		REQUIRE_EQ(visited.size(), item_max - item_min);
+		for (uint32_t step = 0; step < visited.size(); step++) {
+			CHECK_EQ(visited[step], item_max - 1u - step);
+		}
+	}
 }
 
 } // namespace TestRenderForwardClustered
