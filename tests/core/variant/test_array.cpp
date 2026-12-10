@@ -33,6 +33,8 @@
 TEST_FORCE_LINK(test_array)
 
 #include "core/object/callable_mp.h"
+#include "core/object/class_db.h"
+#include "core/object/object.h"
 #include "core/variant/array.h"
 #include "core/variant/typed_array.h"
 #include "tests/test_tools.h"
@@ -788,6 +790,130 @@ TEST_CASE("[Array] Test typed arrays") {
 	Array arr3;
 	arr3.set_typed(Variant::OBJECT, "Node", Variant());
 	CHECK_EQ(arr3.get_typed_class_name(), "Node");
+}
+
+class _TestArrayAssignMutator : public Object {
+	GDCLASS(_TestArrayAssignMutator, Object);
+
+	Array *target_array = nullptr;
+	RID rid;
+	int resize_to = -1;
+
+protected:
+	static void _bind_methods() {
+		ClassDB::bind_method(D_METHOD("get_rid"), &_TestArrayAssignMutator::get_rid);
+	}
+
+public:
+	void configure(Array *p_target_array, RID p_rid, int p_resize_to = -1) {
+		target_array = p_target_array;
+		rid = p_rid;
+		resize_to = p_resize_to;
+	}
+
+	RID get_rid() {
+		if (target_array != nullptr) {
+			target_array->clear();
+			if (resize_to >= 0) {
+				target_array->resize(resize_to);
+			}
+		}
+		return rid;
+	}
+};
+
+TEST_CASE("[Array] assign()") {
+	// Typed conversion from untyped array to typed array.
+	Array untyped = { 1, 2, 3 };
+	Array typed_float;
+	typed_float.set_typed(Variant::FLOAT, StringName(), Variant());
+	typed_float.assign(untyped);
+
+	CHECK_EQ(typed_float.size(), 3);
+	CHECK_EQ(typed_float[0].get_type(), Variant::FLOAT);
+	CHECK_EQ(typed_float[0], Variant(1.0));
+	CHECK_EQ(typed_float[1], Variant(2.0));
+	CHECK_EQ(typed_float[2], Variant(3.0));
+
+	// Typed conversion from convertible typed array to typed array.
+	Array typed_int;
+	typed_int.set_typed(Variant::INT, StringName(), Variant());
+	typed_int.push_back(4);
+	typed_int.push_back(5);
+	typed_float.assign(typed_int);
+
+	CHECK_EQ(typed_float.size(), 2);
+	CHECK_EQ(typed_float[0].get_type(), Variant::FLOAT);
+	CHECK_EQ(typed_float[0], Variant(4.0));
+	CHECK_EQ(typed_float[1], Variant(5.0));
+
+	// Invalid element error leaves target unchanged.
+	Array invalid_source = { 1, "not_a_number", 3 };
+	ERR_PRINT_OFF;
+	typed_float.assign(invalid_source);
+	ERR_PRINT_ON;
+
+	CHECK_EQ(typed_float.size(), 2);
+	CHECK_EQ(typed_float[0], Variant(4.0));
+	CHECK_EQ(typed_float[1], Variant(5.0));
+
+	// Incompatible typed array error leaves target unchanged.
+	Array typed_string;
+	typed_string.set_typed(Variant::STRING, StringName(), Variant());
+	typed_string.push_back("hello");
+	ERR_PRINT_OFF;
+	typed_float.assign(typed_string);
+	ERR_PRINT_ON;
+
+	CHECK_EQ(typed_float.size(), 2);
+	CHECK_EQ(typed_float[0], Variant(4.0));
+	CHECK_EQ(typed_float[1], Variant(5.0));
+
+	// Re-entrant get_rid() mutation of the source array (clear and resize).
+	GDREGISTER_CLASS(_TestArrayAssignMutator);
+
+	_TestArrayAssignMutator *m1 = memnew(_TestArrayAssignMutator);
+	_TestArrayAssignMutator *m2 = memnew(_TestArrayAssignMutator);
+
+	Array source_clear = { m1, m2 };
+	m1->configure(&source_clear, RID::from_uint64(1));
+	m2->configure(nullptr, RID::from_uint64(2));
+
+	Array target_rid;
+	target_rid.set_typed(Variant::RID, StringName(), Variant());
+	target_rid.assign(source_clear);
+
+	CHECK(source_clear.is_empty());
+	CHECK_EQ(target_rid.size(), 2);
+	CHECK_EQ(target_rid[0], Variant(RID::from_uint64(1)));
+	CHECK_EQ(target_rid[1], Variant(RID::from_uint64(2)));
+
+	Array source_resize = { m1, m2 };
+	m1->configure(&source_resize, RID::from_uint64(10), 64);
+	m2->configure(nullptr, RID::from_uint64(20));
+
+	target_rid.assign(source_resize);
+
+	CHECK_EQ(source_resize.size(), 64);
+	CHECK_EQ(target_rid.size(), 2);
+	CHECK_EQ(target_rid[0], Variant(RID::from_uint64(10)));
+	CHECK_EQ(target_rid[1], Variant(RID::from_uint64(20)));
+
+	// Re-entrant mutation followed by a conversion error leaves target unchanged.
+	Array source_err = { m1, "invalid" };
+	m1->configure(&source_err, RID::from_uint64(30));
+
+	ERR_PRINT_OFF;
+	target_rid.assign(source_err);
+	ERR_PRINT_ON;
+
+	CHECK(source_err.is_empty());
+	CHECK_EQ(target_rid.size(), 2);
+	CHECK_EQ(target_rid[0], Variant(RID::from_uint64(10)));
+	CHECK_EQ(target_rid[1], Variant(RID::from_uint64(20)));
+
+	memdelete(m1);
+	memdelete(m2);
 }
 
 } // namespace TestArray
