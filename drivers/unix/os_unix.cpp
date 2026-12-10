@@ -172,6 +172,18 @@ void OS_Unix::initialize_core() {
 }
 
 void OS_Unix::finalize_core() {
+	Vector<String> remaining_temp_libraries;
+	{
+		MutexLock lock(temp_libraries_mutex);
+		for (const KeyValue<void *, String> &E : temp_libraries) {
+			remaining_temp_libraries.push_back(E.value);
+		}
+		temp_libraries.clear();
+	}
+	for (const String &path : remaining_temp_libraries) {
+		DirAccess::remove_absolute(path);
+	}
+
 	memdelete(process_map);
 #ifndef UNIX_SOCKET_UNAVAILABLE
 	NetSocketUnix::cleanup();
@@ -1022,11 +1034,47 @@ Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handl
 
 	ERR_FAIL_COND_V_MSG(!FileAccess::exists(path), ERR_FILE_NOT_FOUND, vformat("Can't open dynamic library, file not found: '%s'.", p_path));
 
-	p_library_handle = dlopen(path.utf8().get_data(), GODOT_DLOPEN_MODE);
-	ERR_FAIL_NULL_V_MSG(p_library_handle, ERR_CANT_OPEN, vformat("Can't open dynamic library: %s. Error: %s.", p_path, dlerror()));
+	String load_path = path;
+	bool using_temp_file = false;
+
+	if (p_data != nullptr && p_data->generate_temp_files) {
+		uint64_t counter = 0;
+		{
+			MutexLock lock(temp_libraries_mutex);
+			counter = ++temp_library_counter;
+		}
+		// Copy the library to a hidden sibling file in the same directory so
+		// overwriting the original in place does not cause SIGBUS and $ORIGIN
+		// RPATH resolution and sibling dependencies continue to work.
+		String temp_path = path.get_base_dir().path_join(vformat(".%s.~%d_%s", path.get_file(), get_process_id(), String::num_uint64(counter)));
+		Error copy_err = DirAccess::copy_absolute(path, temp_path);
+		if (copy_err == OK) {
+			load_path = temp_path;
+			using_temp_file = true;
+		} else {
+			if (FileAccess::exists(temp_path)) {
+				DirAccess::remove_absolute(temp_path);
+			}
+			WARN_PRINT(vformat("Failed to copy dynamic library '%s' to temporary file '%s' (error %d); loading original library directly.", path, temp_path, copy_err));
+		}
+	}
+
+	p_library_handle = dlopen(load_path.utf8().get_data(), GODOT_DLOPEN_MODE);
+	if (!p_library_handle) {
+		const char *err = dlerror();
+		if (using_temp_file) {
+			DirAccess::remove_absolute(load_path);
+		}
+		ERR_FAIL_V_MSG(ERR_CANT_OPEN, vformat("Can't open dynamic library: %s. Error: %s.", p_path, err ? err : ""));
+	}
 
 	if (p_data != nullptr && p_data->r_resolved_path != nullptr) {
 		*p_data->r_resolved_path = path;
+	}
+
+	if (using_temp_file) {
+		MutexLock lock(temp_libraries_mutex);
+		temp_libraries[p_library_handle] = load_path;
 	}
 
 	return OK;
@@ -1036,7 +1084,25 @@ Error OS_Unix::close_dynamic_library(void *p_library_handle) {
 	if (dlclose(p_library_handle)) {
 		return FAILED;
 	}
+
+	_remove_temp_library(p_library_handle);
+
 	return OK;
+}
+
+void OS_Unix::_remove_temp_library(void *p_library_handle) {
+	String path;
+	{
+		MutexLock lock(temp_libraries_mutex);
+		HashMap<void *, String>::Iterator E = temp_libraries.find(p_library_handle);
+		if (E) {
+			path = E->value;
+			temp_libraries.remove(E);
+		}
+	}
+	if (!path.is_empty()) {
+		DirAccess::remove_absolute(path);
+	}
 }
 
 Error OS_Unix::get_dynamic_library_symbol_handle(void *p_library_handle, const String &p_name, void *&p_symbol_handle, bool p_optional) {

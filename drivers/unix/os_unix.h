@@ -57,6 +57,12 @@ class OS_Unix : public OS {
 	HashMap<ProcessID, ProcessInfo> *process_map = nullptr;
 	Mutex process_map_mutex;
 
+	HashMap<void *, String> temp_libraries;
+	Mutex temp_libraries_mutex;
+	uint64_t temp_library_counter = 0;
+
+	void _remove_temp_library(void *p_library_handle);
+
 #if defined(__GLIBC__) || defined(WEB_ENABLED)
 	bool _iconv_ok = true;
 #else
