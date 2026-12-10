@@ -238,6 +238,9 @@ void TextureStreaming::register_project_settings() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/min_lod", PROPERTY_HINT_RANGE, "0,13,1"), 0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/max_lod", PROPERTY_HINT_RANGE, "0,13,1"), 3);
 
+	// Minimum interval between GPU material feedback readbacks in milliseconds.
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/feedback_interval_ms", PROPERTY_HINT_RANGE, "0,1000,1,or_greater"), 30);
+
 	// Inactivity decay: time per mip level of decay in milliseconds.
 	// The first decay happens after one rate period. Set to 0 to disable decay.
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/streaming/inactivity_decay_rate_ms", PROPERTY_HINT_RANGE, "0,60000,100,or_greater"), 5000);
@@ -254,6 +257,7 @@ TextureStreaming::TextureStreaming() {
 	setting_budget_mb = GLOBAL_GET("rendering/textures/streaming/memory_budget_mb");
 	setting_budget_enabled = GLOBAL_GET("rendering/textures/streaming/memory_budget_enabled");
 	setting_inactivity_decay_rate_ms = GLOBAL_GET("rendering/textures/streaming/inactivity_decay_rate_ms");
+	setting_feedback_interval_ms.store(uint64_t(MAX(0, int(GLOBAL_GET("rendering/textures/streaming/feedback_interval_ms")))), std::memory_order_relaxed);
 
 	ProjectSettings::get_singleton()->connect("settings_changed", callable_mp(this, &TextureStreaming::_on_settings_changed));
 
@@ -280,6 +284,7 @@ void TextureStreaming::_on_settings_changed() {
 	setting_budget_mb = GLOBAL_GET("rendering/textures/streaming/memory_budget_mb");
 	setting_budget_enabled = GLOBAL_GET("rendering/textures/streaming/memory_budget_enabled");
 	setting_inactivity_decay_rate_ms = GLOBAL_GET("rendering/textures/streaming/inactivity_decay_rate_ms");
+	setting_feedback_interval_ms.store(uint64_t(MAX(0, int(GLOBAL_GET("rendering/textures/streaming/feedback_interval_ms")))), std::memory_order_relaxed);
 }
 
 void TextureStreaming::_start_streaming() {
@@ -348,6 +353,8 @@ void TextureStreaming::_stop_streaming() {
 		buffer_pool.clear();
 	}
 
+	feedback_slice_scheduler.reset();
+
 	print_verbose("TextureStreaming: Streaming stopped.");
 }
 
@@ -375,6 +382,7 @@ void TextureStreaming::_render_thread_specific_initialization() {
 
 	// Get an initial buffer.
 	current_feedback_buffer = _feedback_buffer_get_next();
+	feedback_slice_scheduler.reset();
 
 	initialized.store(true, std::memory_order_relaxed);
 }
@@ -389,9 +397,12 @@ void TextureStreaming::_feedback_frame_done_callback_render_thread() {
 		return;
 	}
 
-	// Throttle feedback buffer submission to once every 30ms
-	const uint64_t current_ticks = OS::get_singleton()->get_ticks_msec();
-	if (current_ticks - feedback_buffer_last_submit_ticks < 30) {
+	const uint64_t current_ticks_usec = OS::get_singleton()->get_ticks_usec();
+	const uint64_t current_ticks_msec = current_ticks_usec / 1000;
+	const uint64_t interval_ms = setting_feedback_interval_ms.load(std::memory_order_relaxed);
+	const bool is_flushing = flushing_count.load(std::memory_order_relaxed) > 0;
+
+	if (!feedback_slice_scheduler.on_frame_done(current_ticks_usec, interval_ms, is_flushing)) {
 		return;
 	}
 
@@ -400,21 +411,30 @@ void TextureStreaming::_feedback_frame_done_callback_render_thread() {
 		return;
 	}
 
-	// Try to get a new buffer for the next frame
+	// Try to get a new buffer for the next cycle.
 	RID next_buffer = _feedback_buffer_get_next();
 	if (next_buffer.is_null()) {
 		print_verbose("TextureStreaming _feedback_frame_done_callback called but no feedback buffers are available.");
-		feedback_buffer_last_submit_ticks = current_ticks; //
+		feedback_slice_scheduler.on_readback_skipped(current_ticks_msec);
 		return;
 	}
 
-	// Submit the current feedback buffer
+	// Submit the current feedback buffer.
 	MaterialFeedbackBuffer *mb = feedback_buffer_owner.get_or_null(current_feedback_buffer);
 	RD::get_singleton()->buffer_get_data_async(mb->buffer, callable_mp(this, &TextureStreaming::_feedback_handle_data).bind(current_feedback_buffer));
-	feedback_buffer_last_submit_ticks = current_ticks;
+	feedback_slice_scheduler.on_readback_submitted(current_ticks_msec, interval_ms, is_flushing);
 
-	// Swap to the next buffer
+	// Swap to the next buffer.
 	current_feedback_buffer = next_buffer;
+}
+
+TextureStreaming::FeedbackSliceSchedule TextureStreaming::feedback_get_slice_schedule() const {
+	ERR_NOT_ON_RENDER_THREAD_V(FeedbackSliceSchedule());
+	if (!initialized.load(std::memory_order_relaxed)) {
+		return FeedbackSliceSchedule();
+	}
+	const bool is_flushing = flushing_count.load(std::memory_order_relaxed) > 0;
+	return feedback_slice_scheduler.get_schedule(is_flushing);
 }
 
 RID TextureStreaming::feedback_buffer_get_uniform_rid() {

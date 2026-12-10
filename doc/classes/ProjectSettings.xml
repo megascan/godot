@@ -3543,6 +3543,9 @@
 		<member name="rendering/textures/streaming/enabled" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], enables texture streaming. This system dynamically loads and unloads texture mipmaps based on visibility, reducing VRAM usage. Useful for projects with many large textures.
 		</member>
+		<member name="rendering/textures/streaming/feedback_interval_ms" type="int" setter="" getter="" default="30">
+			The minimum interval (in milliseconds) between GPU material feedback readbacks for texture streaming. Streamed materials are partitioned across frames to span this interval, reducing per-frame GPU feedback overhead at higher framerates. Set to [code]0[/code] to sample all visible streamed materials and submit readback every frame.
+		</member>
 		<member name="rendering/textures/streaming/inactivity_decay_rate_ms" type="int" setter="" getter="" default="5000">
 			The time (in milliseconds) per mipmap level of quality decay for textures that are no longer visible. When a streamed texture is not requested by the feedback system (e.g., it's off-screen or occluded), its resolution will gradually decrease by one mipmap level for each interval of this duration.
 			For example, with the default value of [code]5000[/code] ms, a texture that hasn't been visible for 10 seconds will have its quality reduced by 2 mipmap levels.
