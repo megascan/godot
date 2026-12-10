@@ -463,4 +463,100 @@ TEST_CASE("[Quaternion] Finite number checks") {
 			"Quaternion with four components infinite should not be finite.");
 }
 
+TEST_CASE("[Quaternion] Axis and angle") {
+	// Exact identity.
+	const Quaternion q_id(0, 0, 0, 1);
+	CHECK(q_id.get_axis() == Vector3(0, 0, 0));
+	CHECK(q_id.get_angle() == doctest::Approx(0.0));
+
+	// Exact antipode.
+	const Quaternion q_antipode(0, 0, 0, -1);
+	CHECK(q_antipode.get_axis() == Vector3(0, 0, 0));
+	CHECK(q_antipode.get_angle() == doctest::Approx((real_t)Math::TAU));
+
+	// Near-zero, mid-range, and near-360 rotations across arbitrary normalized axes.
+	const Vector3 axis = Vector3(1.0, 2.0, -3.0).normalized();
+	const real_t test_angles[] = {
+		(real_t)0.005,
+		(real_t)Math::deg_to_rad(0.3),
+		(real_t)Math::deg_to_rad(45.0),
+		(real_t)Math::deg_to_rad(180.0),
+		(real_t)Math::deg_to_rad(359.4),
+		(real_t)Math::deg_to_rad(359.7),
+	};
+
+	for (real_t angle : test_angles) {
+		const Quaternion q(axis, angle);
+		const Vector3 extracted_axis = q.get_axis();
+		const real_t extracted_angle = q.get_angle();
+
+		CHECK_MESSAGE(extracted_axis.is_normalized(), "get_axis() should return a unit-length vector for non-zero rotations.");
+		CHECK(extracted_axis.is_equal_approx(axis));
+		CHECK(extracted_angle == doctest::Approx(angle).epsilon(0.001));
+	}
+
+	// Slight normalization drift where |w| > 1 should not produce NaN.
+	const Quaternion q_drift_pos(0.0001, 0, 0, 1.0001);
+	CHECK(q_drift_pos.get_axis().is_finite());
+	CHECK(q_drift_pos.get_axis().is_normalized());
+	CHECK(Math::is_finite(q_drift_pos.get_angle()));
+
+	const Quaternion q_drift_neg(0.0001, 0, 0, -1.0001);
+	CHECK(q_drift_neg.get_axis().is_finite());
+	CHECK(q_drift_neg.get_axis().is_normalized());
+	CHECK(Math::is_finite(q_drift_neg.get_angle()));
+}
+
+TEST_CASE("[Quaternion] Log and exp") {
+	const Vector3 test_vec(1.5, -2.25, 0.75);
+
+	// Exact identity.
+	const Quaternion q_id(0, 0, 0, 1);
+	const Quaternion log_id = q_id.log();
+	CHECK(log_id.is_equal_approx(Quaternion(0, 0, 0, 0)));
+	CHECK(log_id.exp().is_equal_approx(q_id));
+	CHECK(log_id.exp().xform(test_vec).is_equal_approx(q_id.xform(test_vec)));
+
+	// Exact antipode: log() returns a finite full-turn logarithm that roundtrips through exp().
+	const Quaternion q_antipode(0, 0, 0, -1);
+	const Quaternion log_antipode = q_antipode.log();
+	CHECK(log_antipode.is_finite());
+	CHECK(log_antipode.is_equal_approx(Quaternion((real_t)Math::TAU, 0, 0, 0)));
+	CHECK(log_antipode.exp().is_equal_approx(q_antipode));
+	CHECK(log_antipode.exp().xform(test_vec).is_equal_approx(q_antipode.xform(test_vec)));
+
+	// Near-zero, mid-range, and near-360 rotations.
+	const Vector3 axis = Vector3(0.0, 1.0, 0.0);
+	const Vector3 oblique_axis = Vector3(1.0, -2.0, 3.0).normalized();
+	const Vector3 axes[] = { axis, oblique_axis };
+	const real_t test_angles[] = {
+		(real_t)0.005,
+		(real_t)Math::deg_to_rad(0.3),
+		(real_t)Math::deg_to_rad(90.0),
+		(real_t)Math::deg_to_rad(359.4),
+		(real_t)Math::deg_to_rad(359.7),
+	};
+
+	for (const Vector3 &a : axes) {
+		for (real_t angle : test_angles) {
+			const Quaternion q(a, angle);
+			const Quaternion q_log = q.log();
+			const Vector3 expected_log_v = a * angle;
+
+			CHECK(q_log.is_finite());
+			CHECK(q_log.w == doctest::Approx(0.0));
+			CHECK(Vector3(q_log.x, q_log.y, q_log.z).is_equal_approx(expected_log_v));
+
+			const Quaternion q_roundtrip = q_log.exp();
+			CHECK(q_roundtrip.is_equal_approx(q));
+			CHECK(q_roundtrip.xform(test_vec).is_equal_approx(q.xform(test_vec)));
+		}
+	}
+
+	// Slight normalization drift where |w| > 1 should produce finite log() results.
+	CHECK(Quaternion(0, 0, 0, 1.0001).log().is_finite());
+	CHECK(Quaternion(0, 0, 0, -1.0001).log().is_finite());
+	CHECK(Quaternion(0.0001, 0, 0, -1.0001).log().is_finite());
+}
+
 } // namespace TestQuaternion
