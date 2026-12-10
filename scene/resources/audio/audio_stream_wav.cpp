@@ -244,10 +244,26 @@ int AudioStreamPlaybackWAV::_mix_internal(AudioFrame *p_buffer, int p_frames) {
 		len /= 2;
 	}
 
-	int64_t loop_begin = base->loop_begin;
-	int64_t loop_end = base->loop_end;
+	if (len == 0) {
+		for (int i = 0; i < p_frames; i++) {
+			p_buffer[i] = AudioFrame(0, 0);
+		}
+		return 0;
+	}
+
+	int64_t loop_begin = CLAMP(base->loop_begin, (int64_t)0, (int64_t)len - 1);
+	int64_t loop_end = CLAMP(base->loop_end, (int64_t)0, (int64_t)len);
+
+	if (base->loop_mode != AudioStreamWAV::LOOP_DISABLED && loop_end <= loop_begin) {
+		active = false;
+		for (int i = 0; i < p_frames; i++) {
+			p_buffer[i] = AudioFrame(0, 0);
+		}
+		return 0;
+	}
+
 	int64_t begin_limit = (base->loop_mode != AudioStreamWAV::LOOP_DISABLED) ? loop_begin : 0;
-	int64_t end_limit = (base->loop_mode != AudioStreamWAV::LOOP_DISABLED) ? loop_end : len - 1;
+	int64_t end_limit = (base->loop_mode != AudioStreamWAV::LOOP_DISABLED) ? loop_end - 1 : (int64_t)len - 1;
 	bool is_stereo = base->stereo;
 
 	int32_t todo = p_frames;
@@ -289,7 +305,7 @@ int AudioStreamPlaybackWAV::_mix_internal(AudioFrame *p_buffer, int p_frames) {
 				/* loopstart reached */
 				if (loop_format == AudioStreamWAV::LOOP_PINGPONG) {
 					/* bounce ping pong */
-					offset = loop_begin + (loop_begin - offset);
+					offset = CLAMP(loop_begin + (loop_begin - offset), begin_limit, end_limit);
 					increment = -increment;
 					sign *= -1;
 				} else {
@@ -310,7 +326,7 @@ int AudioStreamPlaybackWAV::_mix_internal(AudioFrame *p_buffer, int p_frames) {
 
 				if (loop_format == AudioStreamWAV::LOOP_PINGPONG) {
 					/* bounce ping pong */
-					offset = loop_end - (offset - loop_end);
+					offset = CLAMP(end_limit - (offset - end_limit), begin_limit, end_limit);
 					increment = -increment;
 					sign *= -1;
 				} else {
