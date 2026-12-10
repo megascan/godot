@@ -33,11 +33,17 @@
 #include "core/templates/local_vector.h"
 
 int godot_unzip_get_current_file_info(unzFile p_zip_file, unz_file_info64 &r_file_info, String &r_filepath) {
+	r_file_info = {};
+
 	const uLong short_file_path_buffer_size = 16384ul;
 	char short_file_path_buffer[short_file_path_buffer_size];
 
 	int err = unzGetCurrentFileInfo64(p_zip_file, &r_file_info, short_file_path_buffer, short_file_path_buffer_size, nullptr, 0, nullptr, 0);
-	if (unlikely((err != UNZ_OK) || (r_file_info.size_filename > short_file_path_buffer_size))) {
+	if (err != UNZ_OK) {
+		return err;
+	}
+
+	if (unlikely(r_file_info.size_filename > short_file_path_buffer_size)) {
 		LocalVector<char> long_file_path_buffer;
 		long_file_path_buffer.resize(r_file_info.size_filename);
 
@@ -45,9 +51,11 @@ int godot_unzip_get_current_file_info(unzFile p_zip_file, unz_file_info64 &r_fil
 		if (err != UNZ_OK) {
 			return err;
 		}
-		r_filepath = String::utf8(long_file_path_buffer.ptr(), r_file_info.size_filename);
+		const uLong clamped_size = MIN(r_file_info.size_filename, static_cast<uLong>(long_file_path_buffer.size()));
+		r_filepath = String::utf8(long_file_path_buffer.ptr(), clamped_size);
 	} else {
-		r_filepath = String::utf8(short_file_path_buffer, r_file_info.size_filename);
+		const uLong clamped_size = MIN(r_file_info.size_filename, short_file_path_buffer_size);
+		r_filepath = String::utf8(short_file_path_buffer, clamped_size);
 	}
 
 	return err;
@@ -56,7 +64,7 @@ int godot_unzip_get_current_file_info(unzFile p_zip_file, unz_file_info64 &r_fil
 int godot_unzip_locate_file(unzFile p_zip_file, const String &p_filepath, bool p_case_sensitive) {
 	int err = unzGoToFirstFile(p_zip_file);
 	while (err == UNZ_OK) {
-		unz_file_info64 current_file_info;
+		unz_file_info64 current_file_info = {};
 		String current_filepath;
 		err = godot_unzip_get_current_file_info(p_zip_file, current_file_info, current_filepath);
 		if (err == UNZ_OK) {
