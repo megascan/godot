@@ -55,6 +55,8 @@ void AudioEffectHardLimiterInstance::process(const AudioFrame *p_src_frames, Aud
 
 		if (release_factor > 0.0) {
 			gain = Math::lerp(gain_target, 1.0f, 1.0f - release_factor / release);
+		} else {
+			gain = 1.0f;
 		}
 
 		if (largest_sample * gain > ceiling) {
@@ -80,8 +82,9 @@ void AudioEffectHardLimiterInstance::process(const AudioFrame *p_src_frames, Aud
 
 		gain_bucket_cursor = (gain_bucket_cursor + 1) % gain_samples_to_store;
 
+		float output_gain = gain;
 		for (int j = 0; j < (int)gain_buckets.size(); j++) {
-			gain = MIN(gain, gain_buckets[j]);
+			output_gain = MIN(output_gain, gain_buckets[j]);
 		}
 
 		// Introduce latency by grabbing the AudioFrame stored previously,
@@ -95,8 +98,8 @@ void AudioEffectHardLimiterInstance::process(const AudioFrame *p_src_frames, Aud
 
 		sample_cursor = (sample_cursor + 1) % sample_buffer_left.size();
 
-		p_dst_frames[i].left = dst_buffer_left * gain;
-		p_dst_frames[i].right = dst_buffer_right * gain;
+		p_dst_frames[i].left = dst_buffer_left * output_gain;
+		p_dst_frames[i].right = dst_buffer_right * output_gain;
 	}
 }
 
