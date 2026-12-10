@@ -39,6 +39,7 @@
 #include "../shapes/jolt_shape_3d.h"
 #include "jolt_body_activation_listener_3d.h"
 #include "jolt_contact_listener_3d.h"
+#include "jolt_job_system.h"
 #include "jolt_layers.h"
 #include "jolt_physics_direct_space_state_3d.h"
 
@@ -109,7 +110,7 @@ void JoltSpace3D::_post_step(float p_step) {
 	}
 }
 
-JoltSpace3D::JoltSpace3D(JPH::JobSystem *p_job_system, JPH::TempAllocator *p_temp_allocator) :
+JoltSpace3D::JoltSpace3D(JoltJobSystem *p_job_system, JPH::TempAllocator *p_temp_allocator) :
 		job_system(p_job_system),
 		temp_allocator(p_temp_allocator),
 		layers(new JoltLayers()),
@@ -189,6 +190,10 @@ void JoltSpace3D::step(float p_step) {
 	last_step = p_step;
 
 	_pre_step(p_step);
+
+	job_system->set_active_body_count(
+			physics_system->GetNumActiveBodies(JPH::EBodyType::RigidBody),
+			physics_system->GetNumActiveBodies(JPH::EBodyType::SoftBody));
 
 	const JPH::EPhysicsUpdateError update_error = physics_system->Update(p_step, 1, temp_allocator, job_system);
 

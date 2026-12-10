@@ -64,6 +64,7 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 		static Job *pop_completed();
 
 		void queue();
+		void execute_inline();
 
 		Job &operator=(const Job &p_other) = delete;
 		Job &operator=(Job &&p_other) = delete;
@@ -79,8 +80,10 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 #endif
 
 	JPH::FixedSizeFreeList<Job> jobs;
+	std::atomic<uint32_t> active_jobs = 0;
 
-	int thread_count = 0;
+	int max_thread_count = 0;
+	int effective_concurrency = 0;
 
 	virtual int GetMaxConcurrency() const override;
 
@@ -93,6 +96,10 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 
 public:
 	JoltJobSystem();
+	explicit JoltJobSystem(int p_max_thread_count);
+	~JoltJobSystem();
+
+	void set_active_body_count(uint32_t p_rigid_body_count, uint32_t p_soft_body_count);
 
 	void pre_step();
 	void post_step();
