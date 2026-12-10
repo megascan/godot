@@ -57,8 +57,11 @@
 
 namespace RendererSceneRenderImplementation {
 
+struct RenderForwardClusteredTestHelper;
+
 class RenderForwardClustered : public RendererSceneRenderRD {
 	friend SceneShaderForwardClustered;
+	friend struct RenderForwardClusteredTestHelper;
 
 	enum {
 		SCENE_UNIFORM_SET = 0,
@@ -498,6 +501,11 @@ private:
 
 	struct GeometryInstanceData;
 	class GeometryInstanceForwardClustered;
+
+	static _FORCE_INLINE_ bool _is_shadow_pass_mode(PassMode p_pass_mode) {
+		return p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP;
+	}
+	static uint32_t _compute_instance_depth_layer(bool p_is_shadow_pass, const RenderSceneDataRD *p_scene_data, const Plane &p_near_plane, float p_z_max, GeometryInstanceForwardClustered *p_inst);
 
 	struct GeometryInstanceLightmapSH {
 		Color sh[9];
