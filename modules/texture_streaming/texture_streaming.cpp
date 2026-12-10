@@ -320,13 +320,18 @@ void TextureStreaming::_stop_streaming() {
 	}
 
 	// Prevent the render thread callback from doing further work.
-	initialized.store(false, std::memory_order_relaxed);
+	initialized.store(false, std::memory_order_release);
 
-	// Disconnect the frame signal so no new feedback is submitted.
+	// Disconnect the frame signal so no new feedback is submitted, then wait for
+	// any queued render-thread callbacks to drain before resetting render-thread state.
 	RenderingServer *rs = RenderingServer::get_singleton();
-	if (rs && rs->is_connected("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback))) {
-		rs->disconnect("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback));
+	if (rs) {
+		if (rs->is_connected("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback))) {
+			rs->disconnect("frame_post_draw", callable_mp(this, &TextureStreaming::_feedback_frame_done_callback));
+		}
+		rs->sync();
 	}
+	initialized.store(false, std::memory_order_release);
 
 	// Stop the feedback processing thread first — no more budget fitting or mip decisions.
 	command_queue.request_exit();
@@ -384,7 +389,7 @@ void TextureStreaming::_render_thread_specific_initialization() {
 	current_feedback_buffer = _feedback_buffer_get_next();
 	feedback_slice_scheduler.reset();
 
-	initialized.store(true, std::memory_order_relaxed);
+	initialized.store(true, std::memory_order_release);
 }
 
 void TextureStreaming::_feedback_frame_done_callback() {
@@ -393,7 +398,7 @@ void TextureStreaming::_feedback_frame_done_callback() {
 }
 
 void TextureStreaming::_feedback_frame_done_callback_render_thread() {
-	if (!initialized.load(std::memory_order_relaxed)) {
+	if (!initialized.load(std::memory_order_acquire)) {
 		return;
 	}
 
@@ -430,7 +435,7 @@ void TextureStreaming::_feedback_frame_done_callback_render_thread() {
 
 TextureStreaming::FeedbackSliceSchedule TextureStreaming::feedback_get_slice_schedule() const {
 	ERR_NOT_ON_RENDER_THREAD_V(FeedbackSliceSchedule());
-	if (!initialized.load(std::memory_order_relaxed)) {
+	if (!initialized.load(std::memory_order_acquire)) {
 		return FeedbackSliceSchedule();
 	}
 	const bool is_flushing = flushing_count.load(std::memory_order_relaxed) > 0;
@@ -439,12 +444,12 @@ TextureStreaming::FeedbackSliceSchedule TextureStreaming::feedback_get_slice_sch
 
 RID TextureStreaming::feedback_buffer_get_uniform_rid() {
 	ERR_NOT_ON_RENDER_THREAD_V(RID());
-	MaterialFeedbackBuffer *_buffer = feedback_buffer_owner.get_or_null(current_feedback_buffer);
-
-	if (!initialized.load(std::memory_order_relaxed)) {
+	if (!initialized.load(std::memory_order_acquire)) {
 		// WARN_PRINT("TextureStreaming feedback_buffer_get_uniform_rid: TextureStreaming not initialized yet.");
 		return RID();
 	}
+
+	MaterialFeedbackBuffer *_buffer = feedback_buffer_owner.get_or_null(current_feedback_buffer);
 
 	if (_buffer && _buffer->buffer.is_valid() && _buffer->buffer_size > 0) {
 		return _buffer->buffer;

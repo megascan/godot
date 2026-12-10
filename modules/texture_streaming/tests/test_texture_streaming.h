@@ -285,6 +285,96 @@ TEST_CASE("[TextureStreaming] Invalid RID and zero interval edge cases") {
 	}
 }
 
+TEST_CASE("[TextureStreaming] Instance data gating falls back to UINT32_MAX for off-slice and disabled feedback") {
+	auto resolve_feedback_index = [](bool p_use_material_feedback, const RID &p_rid, uint32_t p_index, const TextureStreaming::FeedbackSliceSchedule &p_schedule) -> uint32_t {
+		if (p_use_material_feedback && TextureStreaming::FeedbackSliceScheduler::is_material_in_slice(p_rid, p_schedule.current_slice, p_schedule.slice_count)) {
+			return p_index;
+		}
+		return UINT32_MAX;
+	};
+
+	const LocalVector<RID> materials = make_test_material_rids(16);
+	const uint32_t slice_count = 4;
+
+	// Disabled feedback (e.g. reflection probes or secondary passes) always falls back to UINT32_MAX.
+	for (uint32_t i = 0; i < materials.size(); i++) {
+		CHECK(resolve_feedback_index(false, materials[i], i, { 0, 1 }) == UINT32_MAX);
+		CHECK(resolve_feedback_index(false, materials[i], i, { i % slice_count, slice_count }) == UINT32_MAX);
+	}
+
+	// Invalid RID always falls back to UINT32_MAX even when feedback is enabled.
+	CHECK(resolve_feedback_index(true, RID(), 0, { 0, 1 }) == UINT32_MAX);
+	CHECK(resolve_feedback_index(true, RID(), 0, { 0, slice_count }) == UINT32_MAX);
+
+	// Across a full multi-slice cycle, each material resolves to its feedback index on exactly one slice
+	// and falls back to UINT32_MAX on all off-slice frames.
+	for (uint32_t i = 0; i < materials.size(); i++) {
+		uint32_t active_slices = 0;
+		uint32_t skipped_slices = 0;
+		for (uint32_t slice = 0; slice < slice_count; slice++) {
+			const uint32_t resolved = resolve_feedback_index(true, materials[i], i, { slice, slice_count });
+			if (resolved == i) {
+				active_slices++;
+			} else {
+				CHECK(resolved == UINT32_MAX);
+				skipped_slices++;
+			}
+		}
+		CHECK(active_slices == 1);
+		CHECK(skipped_slices == slice_count - 1);
+	}
+}
+
+TEST_CASE("[TextureStreaming] Scheduler reset produces clean state across stop and restart cycles") {
+	TextureStreaming::FeedbackSliceScheduler scheduler;
+	const uint64_t frame_usec = 8333; // 120 FPS
+	const uint64_t interval_ms = 30;
+	uint64_t ticks_usec = 0;
+
+	// Converge to multi-slice operation and advance mid-cycle.
+	for (int i = 0; i < 30; i++) {
+		if (scheduler.on_frame_done(ticks_usec, interval_ms, false)) {
+			scheduler.on_readback_submitted(ticks_usec / 1000, interval_ms, false);
+		}
+		ticks_usec += frame_usec;
+	}
+	CHECK(scheduler.get_schedule(false).slice_count == 4);
+
+	while (scheduler.get_schedule(false).current_slice == 0) {
+		if (scheduler.on_frame_done(ticks_usec, interval_ms, false)) {
+			scheduler.on_readback_submitted(ticks_usec / 1000, interval_ms, false);
+		}
+		ticks_usec += frame_usec;
+	}
+	CHECK(scheduler.get_schedule(false).current_slice > 0);
+
+	// Simulate _stop_streaming() resetting the scheduler mid-cycle.
+	scheduler.reset();
+
+	const TextureStreaming::FeedbackSliceSchedule reset_schedule = scheduler.get_schedule(false);
+	CHECK(reset_schedule.slice_count == TextureStreaming::MIN_FEEDBACK_SLICES);
+	CHECK(reset_schedule.current_slice == 0);
+	CHECK_FALSE(scheduler.has_last_frame);
+	CHECK_FALSE(scheduler.has_smoothed_frame);
+	CHECK_FALSE(scheduler.has_submitted);
+	CHECK(scheduler.slices_completed_in_cycle == 0);
+
+	// First frame after restart must submit immediately without waiting on stale timestamps.
+	ticks_usec = 1000;
+	CHECK(scheduler.on_frame_done(ticks_usec, interval_ms, false));
+	scheduler.on_readback_submitted(ticks_usec / 1000, interval_ms, false);
+
+	// After restart at 60 FPS (16.67 ms), scheduler must converge cleanly to 2 slices (not stale 4).
+	const uint64_t restart_frame_usec = 16667;
+	for (int i = 0; i < 20; i++) {
+		ticks_usec += restart_frame_usec;
+		if (scheduler.on_frame_done(ticks_usec, interval_ms, false)) {
+			scheduler.on_readback_submitted(ticks_usec / 1000, interval_ms, false);
+		}
+	}
+	CHECK(scheduler.get_schedule(false).slice_count == 2);
+}
+
 } // namespace TestTextureStreaming
 
 #endif // MODULE_TEXTURE_STREAMING_ENABLED
