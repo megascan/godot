@@ -2240,13 +2240,14 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 		return;
 	}
 
+	int visible_instances = multimesh_resolve_visible_instances(p_visible, multimesh->instances);
+
 	if (multimesh->data_cache.size()) {
 		// There is a data cache, but we may need to update some sections.
 		_multimesh_mark_all_dirty(multimesh, false, true);
-		int start = multimesh->visible_instances >= 0 ? multimesh->visible_instances : multimesh->instances;
-		for (int i = start; i < p_visible; i++) {
-			_multimesh_mark_dirty(multimesh, i, true);
-		}
+		multimesh_mark_newly_visible_dirty(multimesh->visible_instances, p_visible, multimesh->instances, [&](int p_index) {
+			_multimesh_mark_dirty(multimesh, p_index, true);
+		});
 	}
 
 	multimesh->visible_instances = p_visible;
@@ -2254,8 +2255,9 @@ void MeshStorage::_multimesh_set_visible_instances(RID p_multimesh, int p_visibl
 	if (multimesh->indirect) { //we have to update the command buffer for the instance counts, in each stride this will be the second integer.
 		Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
 		if (mesh != nullptr) {
+			uint32_t visible_count = visible_instances;
 			for (uint32_t i = 0; i < mesh->surface_count; i++) {
-				RD::get_singleton()->buffer_update(multimesh->command_buffer, (i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE) + sizeof(uint32_t), sizeof(uint32_t), &p_visible);
+				RD::get_singleton()->buffer_update(multimesh->command_buffer, (i * sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE) + sizeof(uint32_t), sizeof(uint32_t), &visible_count);
 			}
 		}
 	}

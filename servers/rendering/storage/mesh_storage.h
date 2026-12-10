@@ -166,6 +166,19 @@ public:
 	virtual void multimesh_set_visible_instances(RID p_multimesh, int p_visible);
 	virtual int multimesh_get_visible_instances(RID p_multimesh) const;
 
+	static _FORCE_INLINE_ int multimesh_resolve_visible_instances(int p_visible, int p_instances) {
+		return p_visible >= 0 ? p_visible : p_instances;
+	}
+
+	template <typename MarkDirtyFn>
+	static _FORCE_INLINE_ void multimesh_mark_newly_visible_dirty(int p_previous_visible, int p_visible, int p_instances, MarkDirtyFn &&p_mark_dirty) {
+		int start = multimesh_resolve_visible_instances(p_previous_visible, p_instances);
+		int end = multimesh_resolve_visible_instances(p_visible, p_instances);
+		for (int i = start; i < end; i++) {
+			p_mark_dirty(i);
+		}
+	}
+
 	virtual AABB multimesh_get_aabb(RID p_multimesh);
 
 	virtual RID _multimesh_allocate() = 0;
