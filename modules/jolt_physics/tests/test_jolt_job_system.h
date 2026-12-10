@@ -37,6 +37,7 @@ namespace TestJoltJobSystem {
 void test_adaptive_concurrency_transitions();
 void test_inline_dependency_graph_and_barriers();
 void test_inline_and_parallel_simulation_parity();
+void test_two_live_systems_independent_reclamation();
 
 TEST_CASE("[JoltJobSystem] Adaptive concurrency transitions") {
 	test_adaptive_concurrency_transitions();
@@ -48,6 +49,10 @@ TEST_CASE("[JoltJobSystem] Inline execution dependency graphs and barriers") {
 
 TEST_CASE("[JoltJobSystem] Inline and parallel simulation parity") {
 	test_inline_and_parallel_simulation_parity();
+}
+
+TEST_CASE("[JoltJobSystem] Two live systems reclaim completed jobs independently") {
+	test_two_live_systems_independent_reclamation();
 }
 
 } // namespace TestJoltJobSystem

@@ -74,28 +74,6 @@ JoltJobSystem::Job::~Job() {
 	}
 }
 
-void JoltJobSystem::Job::push_completed(Job *p_job) {
-	Job *prev_head = nullptr;
-
-	do {
-		prev_head = completed_head.load(std::memory_order_relaxed);
-		p_job->completed_next = prev_head;
-	} while (!completed_head.compare_exchange_weak(prev_head, p_job, std::memory_order_release, std::memory_order_relaxed));
-}
-
-JoltJobSystem::Job *JoltJobSystem::Job::pop_completed() {
-	Job *prev_head = nullptr;
-
-	do {
-		prev_head = completed_head.load(std::memory_order_relaxed);
-		if (prev_head == nullptr) {
-			return nullptr;
-		}
-	} while (!completed_head.compare_exchange_weak(prev_head, prev_head->completed_next, std::memory_order_acquire, std::memory_order_relaxed));
-
-	return prev_head;
-}
-
 void JoltJobSystem::Job::queue() {
 	AddRef();
 
@@ -159,13 +137,25 @@ void JoltJobSystem::QueueJobs(JPH::JobSystem::Job **p_jobs, JPH::uint p_job_coun
 }
 
 void JoltJobSystem::FreeJob(JPH::JobSystem::Job *p_job) {
-	Job::push_completed(static_cast<Job *>(p_job));
+	_push_completed(static_cast<Job *>(p_job));
+}
+
+void JoltJobSystem::_push_completed(Job *p_job) {
+	Job *prev_head = completed_head.load(std::memory_order_relaxed);
+
+	do {
+		p_job->completed_next.store(prev_head, std::memory_order_relaxed);
+	} while (!completed_head.compare_exchange_weak(prev_head, p_job, std::memory_order_release, std::memory_order_relaxed));
 }
 
 void JoltJobSystem::_reclaim_jobs() {
-	while (Job *job = Job::pop_completed()) {
+	Job *job = completed_head.exchange(nullptr, std::memory_order_acquire);
+
+	while (job != nullptr) {
+		Job *next = job->completed_next.load(std::memory_order_relaxed);
 		jobs.DestructObject(job);
-		active_jobs.fetch_sub(1, std::memory_order_relaxed);
+		active_jobs.fetch_sub(1, std::memory_order_release);
+		job = next;
 	}
 }
 
@@ -181,9 +171,9 @@ JoltJobSystem::JoltJobSystem(int p_max_thread_count) :
 }
 
 JoltJobSystem::~JoltJobSystem() {
-	while (active_jobs.load(std::memory_order_relaxed) > 0) {
+	while (active_jobs.load(std::memory_order_acquire) > 0) {
 		_reclaim_jobs();
-		if (active_jobs.load(std::memory_order_relaxed) > 0) {
+		if (active_jobs.load(std::memory_order_acquire) > 0) {
 			OS::get_singleton()->delay_usec(100);
 		}
 	}

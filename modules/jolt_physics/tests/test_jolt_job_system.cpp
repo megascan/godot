@@ -352,4 +352,70 @@ void test_inline_and_parallel_simulation_parity() {
 	}
 }
 
+void test_two_live_systems_independent_reclamation() {
+	auto run_batch = [](JoltJobSystem &p_system, uint32_t p_active_bodies, int p_job_count, std::atomic<int> &p_counter) {
+		JPH::JobSystem &base = p_system;
+		p_system.pre_step();
+		p_system.set_active_body_count(p_active_bodies, 0);
+
+		JPH::JobSystem::Barrier *barrier = base.CreateBarrier();
+		REQUIRE(barrier != nullptr);
+
+		LocalVector<JPH::JobHandle> handles;
+		handles.reserve(p_job_count);
+
+		for (int i = 0; i < p_job_count; ++i) {
+			JPH::JobHandle handle = base.CreateJob(
+					"TestTwoSystemsJob",
+					JPH::Color::sCyan,
+					[&p_counter]() {
+						p_counter.fetch_add(1, std::memory_order_relaxed);
+					},
+					1);
+			barrier->AddJob(handle);
+			handles.push_back(handle);
+		}
+
+		JPH::JobHandle::sRemoveDependencies(handles.ptr(), handles.size());
+
+		base.WaitForJobs(barrier);
+		base.DestroyBarrier(barrier);
+	};
+
+	std::atomic<int> system_a_executed{ 0 };
+	std::atomic<int> system_b_executed{ 0 };
+
+	{
+		JoltJobSystem system_a(4);
+
+		{
+			JoltJobSystem system_b(4);
+
+			// Queue and complete inline jobs on system_a without reclaiming yet.
+			run_batch(system_a, 1, 8, system_a_executed);
+
+			// Reclaiming on system_b must not steal system_a's completed jobs or underflow system_b's counter.
+			system_b.post_step();
+
+			// Run parallel jobs on system_b while system_a still has unreclaimed completed jobs.
+			run_batch(system_b, 256, 8, system_b_executed);
+
+			// Reclaim system_a's jobs while system_b has unreclaimed completed jobs.
+			system_a.post_step();
+
+			// Run parallel jobs on system_a and leave them unreclaimed across system_b's destruction.
+			run_batch(system_a, 256, 8, system_a_executed);
+
+			// Run inline jobs on system_b (verifying its free list is intact) and let ~JoltJobSystem() drain system_b only.
+			run_batch(system_b, 1, 8, system_b_executed);
+		}
+
+		// system_b has been destroyed; system_a must still be able to allocate, run, and drain its own jobs cleanly.
+		run_batch(system_a, 1, 8, system_a_executed);
+	}
+
+	CHECK_EQ(system_a_executed.load(std::memory_order_relaxed), 24);
+	CHECK_EQ(system_b_executed.load(std::memory_order_relaxed), 16);
+}
+
 } // namespace TestJoltJobSystem
