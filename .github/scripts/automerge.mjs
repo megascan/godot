@@ -240,12 +240,12 @@ async function listAllCheckRuns(github, owner, repo, ref) {
  */
 export async function findConflictingFiles(github, owner, repo, pr) {
   try {
-    const prFiles = await paginateAll(github, github.rest.pulls.listFiles, {
+    const pullRequestFiles = await paginateAll(github, github.rest.pulls.listFiles, {
       owner,
       repo,
       pull_number: pr.number,
     });
-    const prPaths = new Set(prFiles.map((f) => f.filename).filter(Boolean));
+    const prPaths = new Set(pullRequestFiles.map((f) => f.filename).filter(Boolean));
     if (prPaths.size === 0) return [];
 
     const comparison = await github.rest.repos.compareCommits({
