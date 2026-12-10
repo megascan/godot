@@ -44,6 +44,7 @@ namespace RendererRD {
 
 class LightStorage;
 class MaterialStorage;
+struct TextureStorageTestHelper;
 
 class TextureStorage : public RendererTextureStorage {
 public:
@@ -102,6 +103,7 @@ public:
 private:
 	friend class LightStorage;
 	friend class MaterialStorage;
+	friend struct TextureStorageTestHelper;
 
 	static TextureStorage *singleton;
 
