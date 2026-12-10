@@ -1,0 +1,89 @@
+name: PR Verify (Static Checks & Linux Unit Tests)
+
+on:
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Optional doctest --tc filter pattern for targeted unit tests
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Always run static checks on pull requests even when vars.DISABLE_GODOT_CI is enabled.
+  static-checks:
+    name: Static checks
+    uses: ./.github/workflows/static_checks.yml
+
+  linux-unit-tests:
+    name: Linux unit tests
+    needs: static-checks
+    if: needs.static-checks.outputs.sources-changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-bin
+
+      - name: Restore Godot build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: linux-pr-unit-tests
+        continue-on-error: true
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Build Linux editor with unit tests
+        uses: ./.github/actions/godot-build
+        with:
+          platform: linuxbsd
+          target: editor
+          scons-flags: >-
+            dev_mode=yes
+            tests=yes
+            debug_symbols=no
+            module_mono_enabled=no
+            accesskit=no
+            scu_build=yes
+
+      - name: Save Godot build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: linux-pr-unit-tests
+        continue-on-error: true
+
+      - name: Run targeted Linux unit tests
+        env:
+          TEST_FILTER: ${{ inputs.test-filter || '' }}
+        run: |
+          BIN=$(ls -1 ./bin/godot.linuxbsd.editor.* | grep -v '\.debugsymbols$' | head -n 1)
+          if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+            echo "Error: Built Godot binary not found in ./bin/"
+            ls -la ./bin/ || true
+            exit 1
+          fi
+          "$BIN" --version
+          "$BIN" --help
+          if [ -n "$TEST_FILTER" ]; then
+            "$BIN" --headless --test --force-colors --tc="$TEST_FILTER"
+          else
+            "$BIN" --headless --test --force-colors
+          fi
