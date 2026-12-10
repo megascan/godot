@@ -34,6 +34,15 @@ TEST_FORCE_LINK(test_os)
 
 #include "core/os/os.h"
 
+#ifdef LINUXBSD_ENABLED
+#include "core/io/dir_access.h"
+#include "core/io/file_access.h"
+#include "tests/test_utils.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace TestOS {
 
 TEST_CASE("[OS] Environment variables") {
@@ -199,5 +208,217 @@ TEST_CASE("[OS] Execute") {
 			"Running the command `sh -c \"ls > /dev/null\"` returns a zero (successful) exit code.");
 #endif
 }
+
+#ifdef LINUXBSD_ENABLED
+static Vector<String> _find_temp_library_files(const String &p_dir_path, const String &p_lib_filename) {
+	Vector<String> matches;
+	Ref<DirAccess> dir = DirAccess::open(p_dir_path);
+	if (dir.is_null()) {
+		return matches;
+	}
+	dir->set_include_hidden(true);
+	dir->list_dir_begin();
+	String prefix = "." + p_lib_filename + ".~";
+	String entry = dir->get_next();
+	while (!entry.is_empty()) {
+		if (!dir->current_is_dir() && entry.begins_with(prefix)) {
+			matches.push_back(p_dir_path.path_join(entry));
+		}
+		entry = dir->get_next();
+	}
+	dir->list_dir_end();
+	return matches;
+}
+
+static bool _compile_test_shared_library(const String &p_dir_path, const String &p_lib_path) {
+	String src_path = p_dir_path.path_join("test_dynlib.c");
+	{
+		Ref<FileAccess> f = FileAccess::open(src_path, FileAccess::WRITE);
+		if (f.is_null()) {
+			return false;
+		}
+		// Include a multi-page read-only payload so reading it after truncating
+		// the original file faults untouched pages (which triggers SIGBUS if
+		// dlopen mapped the original file directly).
+		f->store_string(
+				"#include <stddef.h>\n"
+				"static const unsigned char payload[65536] = { [0] = 7, [32768] = 19, [65535] = 16 };\n"
+				"int godot_test_dynlib_value(void) {\n"
+				"\treturn (int)payload[0] + (int)payload[32768] + (int)payload[65535];\n"
+				"}\n");
+	}
+
+	const char *compilers[] = { "cc", "gcc", "clang" };
+	for (const char *compiler : compilers) {
+		List<String> args;
+		args.push_back("-shared");
+		args.push_back("-fPIC");
+		args.push_back("-o");
+		args.push_back(p_lib_path);
+		args.push_back(src_path);
+		int exit_code = -1;
+		String output;
+		Error err = OS::get_singleton()->execute(compiler, args, &output, &exit_code, true);
+		if (err == OK && exit_code == 0 && FileAccess::exists(p_lib_path)) {
+			DirAccess::remove_absolute(src_path);
+			return true;
+		}
+	}
+
+	DirAccess::remove_absolute(src_path);
+	return false;
+}
+
+TEST_CASE("[OS] Dynamic library temp files on Linux") {
+	String test_dir = TestUtils::get_temp_path(vformat("os_dynlib_test_%d", OS::get_singleton()->get_process_id()));
+	REQUIRE_EQ(DirAccess::make_dir_recursive_absolute(test_dir), OK);
+
+	// 1. Failed dlopen with generate_temp_files = true must not leak a temp file.
+	{
+		String invalid_lib_filename = "libinvalid_test.so";
+		String invalid_lib_path = test_dir.path_join(invalid_lib_filename);
+		{
+			Ref<FileAccess> f = FileAccess::open(invalid_lib_path, FileAccess::WRITE);
+			REQUIRE(f.is_valid());
+			f->store_string("not an ELF shared library");
+		}
+
+		void *handle = nullptr;
+		String resolved_path;
+		OS::GDExtensionData data;
+		data.r_resolved_path = &resolved_path;
+		data.generate_temp_files = true;
+
+		ERR_PRINT_OFF;
+		Error err = OS::get_singleton()->open_dynamic_library(invalid_lib_path, handle, &data);
+		ERR_PRINT_ON;
+
+		CHECK_EQ(err, ERR_CANT_OPEN);
+		CHECK_EQ(handle, nullptr);
+		CHECK(_find_temp_library_files(test_dir, invalid_lib_filename).is_empty());
+
+		DirAccess::remove_absolute(invalid_lib_path);
+	}
+
+	// 2. Valid shared library tests (temp copy, in-place truncation safety, cleanup, and generate_temp_files = false).
+	String lib_filename = "libgodot_os_test.so";
+	String lib_path = test_dir.path_join(lib_filename);
+	if (_compile_test_shared_library(test_dir, lib_path)) {
+		// 2a. generate_temp_files = false should not create any hidden sibling temp files.
+		{
+			void *handle = nullptr;
+			String resolved_path;
+			OS::GDExtensionData data;
+			data.r_resolved_path = &resolved_path;
+			data.generate_temp_files = false;
+
+			REQUIRE_EQ(OS::get_singleton()->open_dynamic_library(lib_path, handle, &data), OK);
+			REQUIRE_NE(handle, nullptr);
+			CHECK_EQ(resolved_path, lib_path);
+			CHECK(_find_temp_library_files(test_dir, lib_filename).is_empty());
+
+			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
+		}
+
+		// 2b. Read-only directory with generate_temp_files = true must fail safely
+		// instead of falling back to dlopen on the original library.
+		if (geteuid() != 0) {
+			String ro_dir = test_dir.path_join("readonly_dir");
+			REQUIRE_EQ(DirAccess::make_dir_recursive_absolute(ro_dir), OK);
+			String ro_lib_path = ro_dir.path_join(lib_filename);
+			REQUIRE_EQ(DirAccess::copy_absolute(lib_path, ro_lib_path), OK);
+			REQUIRE_EQ(::chmod(ro_dir.utf8().get_data(), 0555), 0);
+
+			void *handle = nullptr;
+			String resolved_path;
+			OS::GDExtensionData data;
+			data.r_resolved_path = &resolved_path;
+			data.generate_temp_files = true;
+
+			ERR_PRINT_OFF;
+			Error err = OS::get_singleton()->open_dynamic_library(ro_lib_path, handle, &data);
+			ERR_PRINT_ON;
+
+			CHECK_EQ(err, ERR_CANT_CREATE);
+			CHECK_EQ(handle, nullptr);
+			CHECK(resolved_path.is_empty());
+			CHECK(_find_temp_library_files(ro_dir, lib_filename).is_empty());
+
+			REQUIRE_EQ(::chmod(ro_dir.utf8().get_data(), 0755), 0);
+			DirAccess::remove_absolute(ro_lib_path);
+			DirAccess::remove_absolute(ro_dir);
+		}
+
+		// 2c. Exclusive temp creation must not overwrite or remove pre-existing stale files.
+		{
+			String stale_path = test_dir.path_join(vformat(".%s.~%d_1", lib_filename, OS::get_singleton()->get_process_id()));
+			{
+				Ref<FileAccess> f = FileAccess::open(stale_path, FileAccess::WRITE);
+				REQUIRE(f.is_valid());
+				f->store_string("stale-temp-file");
+			}
+
+			void *handle = nullptr;
+			String resolved_path;
+			OS::GDExtensionData data;
+			data.r_resolved_path = &resolved_path;
+			data.generate_temp_files = true;
+
+			REQUIRE_EQ(OS::get_singleton()->open_dynamic_library(lib_path, handle, &data), OK);
+			REQUIRE_NE(handle, nullptr);
+			CHECK_EQ(resolved_path, lib_path);
+			CHECK_EQ(_find_temp_library_files(test_dir, lib_filename).size(), 2);
+			CHECK_EQ(FileAccess::get_file_as_string(stale_path), "stale-temp-file");
+
+			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
+			Vector<String> remaining = _find_temp_library_files(test_dir, lib_filename);
+			CHECK_EQ(remaining.size(), 1);
+			CHECK_EQ(remaining[0], stale_path);
+			CHECK_EQ(FileAccess::get_file_as_string(stale_path), "stale-temp-file");
+
+			DirAccess::remove_absolute(stale_path);
+		}
+
+		// 2d. generate_temp_files = true should copy to a hidden sibling file,
+		// keep r_resolved_path pointing to the original file, survive truncating
+		// the original file in place, and remove the temp file on close.
+		{
+			void *handle = nullptr;
+			String resolved_path;
+			OS::GDExtensionData data;
+			data.r_resolved_path = &resolved_path;
+			data.generate_temp_files = true;
+
+			REQUIRE_EQ(OS::get_singleton()->open_dynamic_library(lib_path, handle, &data), OK);
+			REQUIRE_NE(handle, nullptr);
+			CHECK_EQ(resolved_path, lib_path);
+
+			Vector<String> temp_files = _find_temp_library_files(test_dir, lib_filename);
+			CHECK_EQ(temp_files.size(), 1);
+
+			// Truncate the original .so file in place (simulating an in-place rebuild).
+			{
+				Ref<FileAccess> f = FileAccess::open(lib_path, FileAccess::WRITE);
+				REQUIRE(f.is_valid());
+			}
+			CHECK_EQ(FileAccess::get_size(lib_path), 0);
+
+			// Invoke the symbol from the loaded library; this would SIGBUS if the original file were mapped directly.
+			void *sym = nullptr;
+			REQUIRE_EQ(OS::get_singleton()->get_dynamic_library_symbol_handle(handle, "godot_test_dynlib_value", sym, false), OK);
+			REQUIRE_NE(sym, nullptr);
+			using TestFn = int (*)();
+			CHECK_EQ(reinterpret_cast<TestFn>(sym)(), 42);
+
+			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
+			CHECK(_find_temp_library_files(test_dir, lib_filename).is_empty());
+		}
+
+		DirAccess::remove_absolute(lib_path);
+	}
+
+	DirAccess::remove_absolute(test_dir);
+}
+#endif // LINUXBSD_ENABLED
 
 } // namespace TestOS
