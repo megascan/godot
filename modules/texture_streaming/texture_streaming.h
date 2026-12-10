@@ -62,6 +62,139 @@ public:
 	static constexpr uint8_t LOD_NO_OVERRIDE = 0;
 	static constexpr uint8_t MAX_LOD_OVERRIDE = MAX_LOD_LEVEL + 1;
 
+	static constexpr uint32_t MIN_FEEDBACK_SLICES = 1;
+	static constexpr uint32_t MAX_FEEDBACK_SLICES = 8;
+
+	struct FeedbackSliceSchedule {
+		uint32_t current_slice = 0;
+		uint32_t slice_count = 1;
+	};
+
+	// Render-thread scheduler that partitions material feedback across N frames
+	// aligned to the async readback interval, with hysteresis at cycle boundaries.
+	struct FeedbackSliceScheduler {
+		static constexpr double FRAME_SMOOTHING_ALPHA = 0.2;
+		static constexpr double MAX_FRAME_DELTA_MS = 250.0;
+		static constexpr double SLICE_HYSTERESIS = 0.08;
+
+		uint32_t current_slice = 0;
+		uint32_t slice_count = MIN_FEEDBACK_SLICES;
+		uint32_t slices_completed_in_cycle = 0;
+		uint64_t last_frame_ticks_usec = 0;
+		bool has_last_frame = false;
+		double smoothed_frame_ms = 0.0;
+		bool has_smoothed_frame = false;
+		uint64_t last_submit_ticks_msec = 0;
+		bool has_submitted = false;
+
+		_FORCE_INLINE_ static bool is_material_in_slice(const RID &p_material_feedback_rid, uint32_t p_current_slice, uint32_t p_slice_count) {
+			if (!p_material_feedback_rid.is_valid()) {
+				return false;
+			}
+			if (p_slice_count <= 1) {
+				return true;
+			}
+			return (p_material_feedback_rid.get_id() % p_slice_count) == p_current_slice;
+		}
+
+		_FORCE_INLINE_ FeedbackSliceSchedule get_schedule(bool p_is_flushing) const {
+			if (p_is_flushing || slice_count <= MIN_FEEDBACK_SLICES) {
+				return { 0, MIN_FEEDBACK_SLICES };
+			}
+			return { current_slice, slice_count };
+		}
+
+		// Advances the schedule after a frame finishes rendering.
+		// Returns true when a full cycle of slices has completed and readback should be submitted.
+		bool on_frame_done(uint64_t p_ticks_usec, uint64_t p_interval_ms, bool p_is_flushing) {
+			if (has_last_frame && p_ticks_usec > last_frame_ticks_usec) {
+				const double frame_ms = double(p_ticks_usec - last_frame_ticks_usec) / 1000.0;
+				if (frame_ms > 0.0 && frame_ms < MAX_FRAME_DELTA_MS) {
+					if (!has_smoothed_frame) {
+						smoothed_frame_ms = frame_ms;
+						has_smoothed_frame = true;
+					} else {
+						smoothed_frame_ms = smoothed_frame_ms * (1.0 - FRAME_SMOOTHING_ALPHA) + frame_ms * FRAME_SMOOTHING_ALPHA;
+					}
+				}
+			}
+			last_frame_ticks_usec = p_ticks_usec;
+			has_last_frame = true;
+
+			if (p_is_flushing) {
+				slice_count = MIN_FEEDBACK_SLICES;
+				current_slice = 0;
+				slices_completed_in_cycle = 1;
+				return true;
+			}
+
+			if (slice_count <= MIN_FEEDBACK_SLICES) {
+				slice_count = MIN_FEEDBACK_SLICES;
+				current_slice = 0;
+			} else {
+				current_slice = (current_slice + 1) % slice_count;
+			}
+			slices_completed_in_cycle++;
+
+			if (slices_completed_in_cycle < slice_count) {
+				return false;
+			}
+
+			const uint64_t current_ticks_msec = p_ticks_usec / 1000;
+			if (p_interval_ms == 0 || !has_submitted) {
+				return true;
+			}
+			return current_ticks_msec >= last_submit_ticks_msec && (current_ticks_msec - last_submit_ticks_msec) >= p_interval_ms;
+		}
+
+		// Called after buffer_get_data_async is submitted and the feedback buffer is swapped.
+		// Updates slice_count only at this cycle boundary using hysteresis.
+		void on_readback_submitted(uint64_t p_ticks_msec, uint64_t p_interval_ms, bool p_is_flushing) {
+			last_submit_ticks_msec = p_ticks_msec;
+			has_submitted = true;
+			slices_completed_in_cycle = 0;
+			current_slice = 0;
+
+			if (p_is_flushing || p_interval_ms == 0) {
+				slice_count = MIN_FEEDBACK_SLICES;
+				return;
+			}
+
+			if (!has_smoothed_frame || smoothed_frame_ms <= 0.0) {
+				return;
+			}
+
+			const double ratio = double(p_interval_ms) / smoothed_frame_ms;
+			const uint32_t candidate = CLAMP(uint32_t(Math::ceil(ratio)), MIN_FEEDBACK_SLICES, MAX_FEEDBACK_SLICES);
+			if (candidate > slice_count) {
+				if (ratio > double(slice_count) + SLICE_HYSTERESIS) {
+					slice_count = candidate;
+				}
+			} else if (candidate < slice_count) {
+				if (slice_count > MIN_FEEDBACK_SLICES && ratio <= double(slice_count - 1) - SLICE_HYSTERESIS) {
+					slice_count = candidate;
+				}
+			}
+		}
+
+		void on_readback_skipped(uint64_t p_ticks_msec) {
+			last_submit_ticks_msec = p_ticks_msec;
+			has_submitted = true;
+		}
+
+		void reset() {
+			current_slice = 0;
+			slice_count = MIN_FEEDBACK_SLICES;
+			slices_completed_in_cycle = 0;
+			last_frame_ticks_usec = 0;
+			has_last_frame = false;
+			smoothed_frame_ms = 0.0;
+			has_smoothed_frame = false;
+			last_submit_ticks_msec = 0;
+			has_submitted = false;
+		}
+	};
+
 protected:
 	static void _bind_methods();
 
@@ -421,6 +554,7 @@ private:
 	uint8_t setting_max_lod = 3; // Worst quality mip level - 3 ≈ 128px for 8K texture
 	uint32_t setting_max_ops_per_second = 500; // 60 fps would be ~8 ops/frame
 	uint64_t setting_inactivity_decay_rate_ms = 5000; // Time per mip level of decay (ms)
+	std::atomic<uint64_t> setting_feedback_interval_ms{ 30 }; // Minimum interval between feedback readbacks (ms)
 	uint32_t setting_budget_mb_override = UINT32_MAX;
 	uint8_t setting_min_lod_override = UINT8_MAX;
 	uint8_t setting_max_lod_override = UINT8_MAX;
@@ -437,7 +571,7 @@ private:
 
 	// Feedback buffer processing
 	Thread feedback_buffer_thread;
-	uint64_t feedback_buffer_last_submit_ticks = 0;
+	FeedbackSliceScheduler feedback_slice_scheduler;
 
 	// Budget fitting candidate structure.
 	// Tracks each texture's constraints, target mip level, and priority metrics.
@@ -627,6 +761,7 @@ public:
 	// Feedback Buffer API
 	uint32_t feedback_buffer_material_index(RID p_material);
 	RID feedback_buffer_get_uniform_rid();
+	FeedbackSliceSchedule feedback_get_slice_schedule() const;
 
 	// Texture API - safe from any thread
 	RID texture_configure_streaming(RID p_texture, Image::Format p_format, int p_width, int p_height, int p_min_lod = 0, int p_max_lod = 0, Callable p_reload_callable = Callable());

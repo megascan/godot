@@ -1363,34 +1363,36 @@ void fragment_shader(in SceneData scene_data) {
 #if defined(TEXTURE_STREAMING)
 #if !defined(MODE_RENDER_DEPTH)
 	if (sc_material_feedback()) {
-		// Instance has materials which require feedback.
+		const uint material_feedback_index = instances.data[instance_index].material_feedback_index;
+		if (material_feedback_index != 0xffffffffu) {
+			// Instance has materials which require feedback.
 #if !defined(STREAMING_LOD_USED)
-		vec2 uv_ddx = dFdx(uv_interp);
-		vec2 uv_ddy = dFdy(uv_interp);
+			vec2 uv_ddx = dFdx(uv_interp);
+			vec2 uv_ddy = dFdy(uv_interp);
 #endif
 
-		if (!gl_HelperInvocation) {
+			if (!gl_HelperInvocation) {
 #if defined(STREAMING_LOD_USED)
-			// The shader supplied the level itself.
-			float footprint_sq = streaming_footprint_sq_from_lod(streaming_lod);
+				// The shader supplied the level itself.
+				float footprint_sq = streaming_footprint_sq_from_lod(streaming_lod);
 #else
-			// Calculate the mip level needed for the current fragment based on UV derivatives.
-			float footprint_sq = streaming_footprint_sq(uv_ddx, uv_ddy);
+				// Calculate the mip level needed for the current fragment based on UV derivatives.
+				float footprint_sq = streaming_footprint_sq(uv_ddx, uv_ddy);
 #endif
 
-			// Bitwise NOT inverts the ordering so that smaller footprint_sq (higher quality)
-			// maps to larger uint values, allowing atomicMax with a 0-cleared buffer.
-			uint required_mip = ~floatBitsToUint(footprint_sq);
+				// Bitwise NOT inverts the ordering so that smaller footprint_sq (higher quality)
+				// maps to larger uint values, allowing atomicMax with a 0-cleared buffer.
+				uint required_mip = ~floatBitsToUint(footprint_sq);
 
-			// Reduce atomic contention using subgroup operations.
-			// Find maximum inverted mip level across all invocations in the subgroup, then only
-			// one invocation performs the atomic write.
-			// Right now this assumes all invocations will have the same instance index.
-			// If that is not true then probably need a subgroupAllEqual check first + fallback.
-			uint subgroup_max_mip = subgroupMax(required_mip);
-			if (subgroupElect()) {
-				const uint material_feedback_index = instances.data[instance_index].material_feedback_index;
-				atomicMax(material_feedback.data[material_feedback_index], subgroup_max_mip);
+				// Reduce atomic contention using subgroup operations.
+				// Find maximum inverted mip level across all invocations in the subgroup, then only
+				// one invocation performs the atomic write.
+				// Right now this assumes all invocations will have the same instance index.
+				// If that is not true then probably need a subgroupAllEqual check first + fallback.
+				uint subgroup_max_mip = subgroupMax(required_mip);
+				if (subgroupElect()) {
+					atomicMax(material_feedback.data[material_feedback_index], subgroup_max_mip);
+				}
 			}
 		}
 	}
