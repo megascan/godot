@@ -74,28 +74,6 @@ JoltJobSystem::Job::~Job() {
 	}
 }
 
-void JoltJobSystem::Job::push_completed(Job *p_job) {
-	Job *prev_head = nullptr;
-
-	do {
-		prev_head = completed_head.load(std::memory_order_relaxed);
-		p_job->completed_next = prev_head;
-	} while (!completed_head.compare_exchange_weak(prev_head, p_job, std::memory_order_release, std::memory_order_relaxed));
-}
-
-JoltJobSystem::Job *JoltJobSystem::Job::pop_completed() {
-	Job *prev_head = nullptr;
-
-	do {
-		prev_head = completed_head.load(std::memory_order_relaxed);
-		if (prev_head == nullptr) {
-			return nullptr;
-		}
-	} while (!completed_head.compare_exchange_weak(prev_head, prev_head->completed_next, std::memory_order_acquire, std::memory_order_relaxed));
-
-	return prev_head;
-}
-
 void JoltJobSystem::Job::queue() {
 	AddRef();
 
@@ -106,8 +84,13 @@ void JoltJobSystem::Job::queue() {
 	task_id = WorkerThreadPool::get_singleton()->add_native_task(&_execute, this, true, task_name);
 }
 
+void JoltJobSystem::Job::execute_inline() {
+	AddRef();
+	_execute(this);
+}
+
 int JoltJobSystem::GetMaxConcurrency() const {
-	return thread_count;
+	return effective_concurrency;
 }
 
 JPH::JobHandle JoltJobSystem::CreateJob(const char *p_name, JPH::ColorArg p_color, const JPH::JobSystem::JobFunction &p_job_function, JPH::uint32 p_dependency_count) {
@@ -118,6 +101,7 @@ JPH::JobHandle JoltJobSystem::CreateJob(const char *p_name, JPH::ColorArg p_colo
 
 		if (job_index != JPH::FixedSizeFreeList<Job>::cInvalidObjectIndex) {
 			job = &jobs.Get(job_index);
+			active_jobs.fetch_add(1, std::memory_order_relaxed);
 			break;
 		}
 
@@ -139,7 +123,11 @@ JPH::JobHandle JoltJobSystem::CreateJob(const char *p_name, JPH::ColorArg p_colo
 }
 
 void JoltJobSystem::QueueJob(JPH::JobSystem::Job *p_job) {
-	static_cast<Job *>(p_job)->queue();
+	if (effective_concurrency <= 1) {
+		static_cast<Job *>(p_job)->execute_inline();
+	} else {
+		static_cast<Job *>(p_job)->queue();
+	}
 }
 
 void JoltJobSystem::QueueJobs(JPH::JobSystem::Job **p_jobs, JPH::uint p_job_count) {
@@ -149,19 +137,61 @@ void JoltJobSystem::QueueJobs(JPH::JobSystem::Job **p_jobs, JPH::uint p_job_coun
 }
 
 void JoltJobSystem::FreeJob(JPH::JobSystem::Job *p_job) {
-	Job::push_completed(static_cast<Job *>(p_job));
+	_push_completed(static_cast<Job *>(p_job));
+}
+
+void JoltJobSystem::_push_completed(Job *p_job) {
+	Job *prev_head = completed_head.load(std::memory_order_relaxed);
+
+	do {
+		p_job->completed_next.store(prev_head, std::memory_order_relaxed);
+	} while (!completed_head.compare_exchange_weak(prev_head, p_job, std::memory_order_release, std::memory_order_relaxed));
 }
 
 void JoltJobSystem::_reclaim_jobs() {
-	while (Job *job = Job::pop_completed()) {
+	Job *job = completed_head.exchange(nullptr, std::memory_order_acquire);
+
+	while (job != nullptr) {
+		Job *next = job->completed_next.load(std::memory_order_relaxed);
 		jobs.DestructObject(job);
+		active_jobs.fetch_sub(1, std::memory_order_release);
+		job = next;
 	}
 }
 
 JoltJobSystem::JoltJobSystem() :
+		JoltJobSystem(WorkerThreadPool::get_singleton()->get_thread_count()) {
+}
+
+JoltJobSystem::JoltJobSystem(int p_max_thread_count) :
 		JPH::JobSystemWithBarrier(JPH::cMaxPhysicsBarriers),
-		thread_count(MAX(1, WorkerThreadPool::get_singleton()->get_thread_count())) {
+		max_thread_count(MAX(1, p_max_thread_count)),
+		effective_concurrency(max_thread_count) {
 	jobs.Init(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsJobs);
+}
+
+JoltJobSystem::~JoltJobSystem() {
+	while (active_jobs.load(std::memory_order_acquire) > 0) {
+		_reclaim_jobs();
+		if (active_jobs.load(std::memory_order_acquire) > 0) {
+			OS::get_singleton()->delay_usec(100);
+		}
+	}
+}
+
+void JoltJobSystem::set_active_body_count(uint32_t p_rigid_body_count, uint32_t p_soft_body_count) {
+	if (max_thread_count <= 1) {
+		effective_concurrency = 1;
+		return;
+	}
+
+	constexpr uint64_t BODIES_PER_THREAD = 64;
+	constexpr uint64_t SOFT_BODY_WEIGHT = 128;
+
+	const uint64_t weighted_bodies = uint64_t(p_rigid_body_count) + uint64_t(p_soft_body_count) * SOFT_BODY_WEIGHT;
+	const uint64_t desired_threads = (weighted_bodies + BODIES_PER_THREAD - 1) / BODIES_PER_THREAD;
+
+	effective_concurrency = (int)CLAMP(desired_threads, (uint64_t)1, (uint64_t)max_thread_count);
 }
 
 void JoltJobSystem::pre_step() {
@@ -170,6 +200,7 @@ void JoltJobSystem::pre_step() {
 
 void JoltJobSystem::post_step() {
 	_reclaim_jobs();
+	effective_concurrency = max_thread_count;
 }
 
 #ifdef DEBUG_ENABLED
