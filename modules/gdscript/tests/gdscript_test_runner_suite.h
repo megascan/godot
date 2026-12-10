@@ -36,6 +36,7 @@
 
 #include "core/io/file_access.h"
 #include "core/io/resource_loader.h"
+#include "core/object/worker_thread_pool.h"
 #include "tests/test_macros.h"
 #include "tests/test_utils.h"
 
@@ -175,6 +176,73 @@ TEST_CASE("[Modules][GDScript] Validate multi-line string error positions") {
 	check_single_multiline_string_error("\\uD800\\\n\\u0041", 2, 5, 2, 7, "Invalid UTF-16 sequence in string, unpaired lead surrogate.");
 	check_single_multiline_string_error("\\uD800\\", 2, 5, 2, 7, "Invalid UTF-16 sequence in string, unpaired lead surrogate");
 	check_single_multiline_string_error("\\uD800\\\nx", 2, 5, 2, 7, "Invalid UTF-16 sequence in string, unpaired lead surrogate");
+}
+
+TEST_CASE("[Modules][GDScript] Concurrent OPCODE_OPERATOR specialization") {
+	GDScriptLanguage::get_singleton()->init();
+
+	constexpr int rounds = 64;
+	constexpr int task_count = 8;
+
+	struct ConcurrentOpContext {
+		Ref<RefCounted> instances[task_count];
+		bool results_ok[task_count] = {};
+	};
+
+	auto run_task = [](void *p_userdata, uint32_t p_index) {
+		ConcurrentOpContext *ctx = static_cast<ConcurrentOpContext *>(p_userdata);
+		const int64_t a = static_cast<int64_t>(p_index) + 10;
+		const int64_t b = static_cast<int64_t>(p_index % 5) + 2;
+
+		const Variant bin_res = ctx->instances[p_index]->call("eval_binary", a, b);
+		const Variant unary_res = ctx->instances[p_index]->call("eval_unary", a);
+		const Variant div_res = ctx->instances[p_index]->call("eval_div_mod", a, b);
+
+		const int64_t expected_bin = (a + b) + (a - b) + (a * b);
+		const int64_t expected_unary = -a;
+		const int64_t expected_div = (a / b) + (a % b);
+
+		ctx->results_ok[p_index] =
+				(bin_res.get_type() == Variant::INT && int64_t(bin_res) == expected_bin) &&
+				(unary_res.get_type() == Variant::INT && int64_t(unary_res) == expected_unary) &&
+				(div_res.get_type() == Variant::INT && int64_t(div_res) == expected_div);
+	};
+
+	for (int round = 0; round < rounds; round++) {
+		Ref<GDScript> gdscript = memnew(GDScript);
+		gdscript->set_source_code(R"(
+extends RefCounted
+
+func eval_binary(a, b):
+	return (a + b) + (a - b) + (a * b)
+
+func eval_unary(a):
+	return -a
+
+func eval_div_mod(a, b):
+	return (a / b) + (a % b)
+)");
+		ERR_PRINT_OFF;
+		const Error err = gdscript->reload();
+		ERR_PRINT_ON;
+		REQUIRE_MESSAGE(err == OK, "The script should compile successfully.");
+
+		ConcurrentOpContext ctx;
+		for (int i = 0; i < task_count; i++) {
+			Ref<RefCounted> instance = memnew(RefCounted);
+			instance->set_script(gdscript);
+			ctx.instances[i] = instance;
+		}
+
+		WorkerThreadPool::GroupID group_id = WorkerThreadPool::get_singleton()->add_native_group_task(run_task, &ctx, task_count, task_count, true);
+		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_id);
+
+		bool all_ok = true;
+		for (int i = 0; i < task_count; i++) {
+			all_ok &= ctx.results_ok[i];
+		}
+		CHECK_MESSAGE(all_ok, "All concurrent untyped operator evaluations should produce exact results.");
+	}
 }
 
 } // namespace GDScriptTests
