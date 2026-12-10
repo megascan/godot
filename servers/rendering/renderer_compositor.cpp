@@ -62,5 +62,7 @@ RendererCompositor::RendererCompositor() {
 }
 
 RendererCompositor::~RendererCompositor() {
-	singleton = nullptr;
+	if (singleton == this) {
+		singleton = nullptr;
+	}
 }

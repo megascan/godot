@@ -500,8 +500,11 @@ private:
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
 
 	struct GeometryInstanceData;
+
+protected:
 	class GeometryInstanceForwardClustered;
 
+private:
 	static _FORCE_INLINE_ bool _is_shadow_pass_mode(PassMode p_pass_mode) {
 		return p_pass_mode == PASS_MODE_SHADOW || p_pass_mode == PASS_MODE_SHADOW_DP;
 	}
@@ -581,6 +584,7 @@ private:
 				compilation_dirty_element(this), compilation_all_element(this) {}
 	};
 
+protected:
 	class GeometryInstanceForwardClustered : public RenderGeometryInstanceBase {
 	public:
 		// lightmap
@@ -631,6 +635,7 @@ private:
 		virtual void set_softshadow_projector_pairing(bool p_softshadow, bool p_projector) override;
 	};
 
+private:
 	// These are not used in the Forward+ path, it has different light clustering tech.
 	virtual uint32_t get_max_lights_total() override { return 0; }
 	virtual uint32_t get_max_lights_per_mesh() override { return 0; }
