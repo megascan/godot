@@ -1,0 +1,76 @@
+name: Automerge Queue
+
+on:
+  pull_request_target:
+    types:
+      - labeled
+      - unlabeled
+      - ready_for_review
+      - synchronize
+      - reopened
+  pull_request_review:
+    types:
+      - submitted
+  check_suite:
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Evaluate the queue without updating or merging PRs
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: automerge-queue-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    name: Automerge Queue
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (
+          (github.event.action == 'labeled' && (github.event.label.name == 'automerge' || startsWith(github.event.label.name, 'merge-wave-'))) ||
+          (github.event.action == 'unlabeled' && (github.event.label.name == 'merge-blocked' || startsWith(github.event.label.name, 'merge-wave-'))) ||
+          github.event.action == 'ready_for_review' ||
+          github.event.action == 'synchronize' ||
+          github.event.action == 'reopened'
+        )
+      )
+    steps:
+      # Always check out the trusted default branch; never check out untrusted PR head code.
+      - name: Checkout trusted default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Generate scoped GitHub App token (optional)
+        id: app-token
+        if: ${{ vars.AUTOMERGE_APP_ID != '' }}
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Process staged wave automerge queue
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.app-token.outputs.token || github.token }}
+          script: |
+            const { runAutomergeQueue } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/automerge.mjs`);
+            const dryRun = context.eventName === "workflow_dispatch" && context.payload.inputs?.dry_run === "true";
+            const actions = await runAutomergeQueue({ github, context, dryRun });
+            core.info(`Automerge queue summary: ${JSON.stringify(actions)}`);
