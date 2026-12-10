@@ -11,6 +11,7 @@
 export const AUTOMERGE_LABEL = "automerge";
 export const BLOCKED_LABEL = "merge-blocked";
 export const WAVE_LABEL_PATTERN = /^merge-wave-(\d+)$/;
+export const ALLOWED_APPROVER_PERMISSIONS = new Set(["write", "maintain", "admin"]);
 
 const FAILING_CHECK_CONCLUSIONS = new Set([
   "failure",
@@ -122,11 +123,32 @@ export function selectQueueCandidates(openPrs, owner, repo, defaultBranch) {
 }
 
 /**
- * Summarize latest decisive review state per reviewer.
- * @param {any[]} reviews
- * @returns {{ approved: boolean, changesRequested: boolean, approvers: string[], blockers: string[] }}
+ * Check whether a repository permission level grants maintainer approval rights.
+ * @param {unknown} permission
+ * @returns {boolean}
  */
-export function evaluateReviews(reviews = []) {
+export function hasMaintainerPermission(permission) {
+  return typeof permission === "string" && ALLOWED_APPROVER_PERMISSIONS.has(permission.toLowerCase());
+}
+
+/**
+ * Summarize latest decisive review state per reviewer, requiring write, maintain,
+ * or admin repository permission for counted approvers. Fails closed if no
+ * permission resolver is provided or if permission lookup fails.
+ *
+ * @param {any[]} reviews
+ * @param {{ resolvePermission?: (username: string) => Promise<string | null | undefined>, logger?: any }} [options]
+ * @returns {Promise<{
+ *   approved: boolean,
+ *   changesRequested: boolean,
+ *   approvers: string[],
+ *   blockers: string[],
+ *   unauthorizedApprovers: string[],
+ *   permissionErrors: string[],
+ * }>}
+ */
+export async function evaluateReviews(reviews = [], options = {}) {
+  const { resolvePermission, logger = console } = options;
   const latestByUser = new Map();
   for (const review of reviews) {
     const login = review?.user?.login;
@@ -137,11 +159,33 @@ export function evaluateReviews(reviews = []) {
     }
   }
 
-  const approvers = [];
+  const candidateApprovers = [];
   const blockers = [];
   for (const [login, state] of latestByUser.entries()) {
-    if (state === "APPROVED") approvers.push(login);
+    if (state === "APPROVED") candidateApprovers.push(login);
     if (state === "CHANGES_REQUESTED") blockers.push(login);
+  }
+
+  const approvers = [];
+  const unauthorizedApprovers = [];
+  const permissionErrors = [];
+
+  for (const login of candidateApprovers) {
+    if (typeof resolvePermission !== "function") {
+      permissionErrors.push(login);
+      continue;
+    }
+    try {
+      const permission = await resolvePermission(login);
+      if (hasMaintainerPermission(permission)) {
+        approvers.push(login);
+      } else {
+        unauthorizedApprovers.push(login);
+      }
+    } catch (err) {
+      logger.warn?.(`Failed to resolve repository permission for @${login}: ${err?.message || err}`);
+      permissionErrors.push(login);
+    }
   }
 
   return {
@@ -149,6 +193,8 @@ export function evaluateReviews(reviews = []) {
     changesRequested: blockers.length > 0,
     approvers,
     blockers,
+    unauthorizedApprovers,
+    permissionErrors,
   };
 }
 
@@ -409,6 +455,24 @@ export async function runAutomergeQueue({
     mergeablePollDelayMs,
   });
 
+  const permissionCache = new Map();
+  const resolvePermission = async (username) => {
+    if (permissionCache.has(username)) {
+      return permissionCache.get(username);
+    }
+    const response = await github.rest.repos.getCollaboratorPermissionLevel({
+      owner,
+      repo,
+      username,
+    });
+    const permission = response?.data?.permission;
+    if (typeof permission !== "string" || permission.length === 0) {
+      throw new Error(`Missing repository permission for ${username}`);
+    }
+    permissionCache.set(username, permission);
+    return permission;
+  };
+
   const actionsTaken = [];
 
   for (let iteration = 0; iteration < maxIterations; iteration += 1) {
@@ -465,11 +529,16 @@ export async function runAutomergeQueue({
       repo,
       pull_number: pr.number,
     });
-    const reviewSummary = evaluateReviews(reviews);
+    const reviewSummary = await evaluateReviews(reviews, { resolvePermission, logger });
     if (!reviewSummary.approved) {
-      const reason = reviewSummary.changesRequested
-        ? `PR #${pr.number} has active change requests from: ${reviewSummary.blockers.map((u) => `@${u}`).join(", ")}.`
-        : `PR #${pr.number} requires at least one maintainer approval before auto-merge.`;
+      let reason;
+      if (reviewSummary.changesRequested) {
+        reason = `PR #${pr.number} has active change requests from: ${reviewSummary.blockers.map((u) => `@${u}`).join(", ")}.`;
+      } else if (reviewSummary.permissionErrors.length > 0) {
+        reason = `Unable to verify repository permissions for approver(s) (${reviewSummary.permissionErrors.map((u) => `@${u}`).join(", ")}); failing closed. PR #${pr.number} requires verified write, maintain, or admin approval before auto-merge.`;
+      } else {
+        reason = `PR #${pr.number} requires at least one approval from a maintainer with write, maintain, or admin repository permission before auto-merge.`;
+      }
       await blockPullRequest(github, owner, repo, pr.number, reason, [], { dryRun, logger });
       actionsTaken.push({ pr: pr.number, action: "blocked-approval" });
       if (dryRun) break;
