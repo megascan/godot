@@ -71,7 +71,7 @@ PackedStringArray ZIPReader::get_files() {
 
 	List<String> s;
 	do {
-		unz_file_info64 file_info;
+		unz_file_info64 file_info = {};
 		String filepath;
 
 		err = godot_unzip_get_current_file_info(uzf, file_info, filepath);

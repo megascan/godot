@@ -102,4 +102,116 @@ TEST_CASE("[ZIPReader] read files") {
 	CHECK(reader->get_compression_level(world_path, false) == 9);
 }
 
+TEST_CASE("[ZIPReader] truncated entry after valid entry") {
+	const String path = TestUtils::get_temp_path("truncated_entry.zip");
+	{
+		Ref<ZIPPacker> packer;
+		packer.instantiate();
+		REQUIRE(packer->open(path, ZIPPacker::APPEND_CREATE) == OK);
+
+		REQUIRE(packer->start_file("valid.txt") == OK);
+		REQUIRE(packer->write_file(String("hello").to_utf8_buffer()) == OK);
+		REQUIRE(packer->close_file() == OK);
+
+		REQUIRE(packer->start_file("truncated.txt") == OK);
+		REQUIRE(packer->write_file(String("world").to_utf8_buffer()) == OK);
+		REQUIRE(packer->close_file() == OK);
+
+		REQUIRE(packer->close() == OK);
+	}
+
+	// Corrupt the second Central Directory file header's size_filename so it
+	// extends past EOF, causing unzGetCurrentFileInfo64 to fail when reading the filename.
+	PackedByteArray bytes = FileAccess::get_file_as_bytes(path);
+	REQUIRE(!bytes.is_empty());
+
+	int cd_header_count = 0;
+	int second_cd_offset = -1;
+	for (int i = 0; i <= bytes.size() - 46; i++) {
+		if (bytes[i] == 0x50 && bytes[i + 1] == 0x4b && bytes[i + 2] == 0x01 && bytes[i + 3] == 0x02) {
+			cd_header_count++;
+			if (cd_header_count == 2) {
+				second_cd_offset = i;
+				break;
+			}
+		}
+	}
+	REQUIRE(second_cd_offset >= 0);
+
+	// Central Directory file header offset 28..29 is the 16-bit little-endian filename length.
+	bytes.write[second_cd_offset + 28] = 0xe8;
+	bytes.write[second_cd_offset + 29] = 0x03; // 1000 bytes, well past EOF.
+
+	{
+		Ref<FileAccess> fa = FileAccess::open(path, FileAccess::WRITE);
+		REQUIRE(fa.is_valid());
+		fa->store_buffer(bytes.ptr(), bytes.size());
+	}
+
+	Ref<ZIPReader> reader;
+	reader.instantiate();
+	REQUIRE(reader->open(path) == OK);
+
+	PackedStringArray expected_files;
+	expected_files.push_back("valid.txt");
+	CHECK(reader->get_files() == expected_files);
+	CHECK(reader->read_file("valid.txt", true) == String("hello").to_utf8_buffer());
+
+	ERR_PRINT_OFF;
+	CHECK(reader->read_file("truncated.txt", true).is_empty());
+	ERR_PRINT_ON;
+}
+
+TEST_CASE("[ZIPReader] long filename over 16384 bytes") {
+	const String path = TestUtils::get_temp_path("long_filename.zip");
+	const String long_filename = String("a").repeat(16500) + ".txt";
+	REQUIRE(long_filename.utf8().length() == 16504);
+	const String expected_text = "long filename content";
+
+	{
+		Ref<ZIPPacker> packer;
+		packer.instantiate();
+		REQUIRE(packer->open(path, ZIPPacker::APPEND_CREATE) == OK);
+		REQUIRE(packer->start_file(long_filename) == OK);
+		REQUIRE(packer->write_file(expected_text.to_utf8_buffer()) == OK);
+		REQUIRE(packer->close_file() == OK);
+		REQUIRE(packer->close() == OK);
+	}
+
+	Ref<ZIPReader> reader;
+	reader.instantiate();
+	REQUIRE(reader->open(path) == OK);
+
+	PackedStringArray expected_files;
+	expected_files.push_back(long_filename);
+	CHECK(reader->get_files() == expected_files);
+	CHECK(reader->read_file(long_filename, true) == expected_text.to_utf8_buffer());
+}
+
+TEST_CASE("[ZIPReader] exact 16384-byte filename") {
+	const String path = TestUtils::get_temp_path("exact_16384_filename.zip");
+	const String exact_filename = String("b").repeat(16380) + ".txt";
+	REQUIRE(exact_filename.utf8().length() == 16384);
+	const String expected_text = "exact boundary content";
+
+	{
+		Ref<ZIPPacker> packer;
+		packer.instantiate();
+		REQUIRE(packer->open(path, ZIPPacker::APPEND_CREATE) == OK);
+		REQUIRE(packer->start_file(exact_filename) == OK);
+		REQUIRE(packer->write_file(expected_text.to_utf8_buffer()) == OK);
+		REQUIRE(packer->close_file() == OK);
+		REQUIRE(packer->close() == OK);
+	}
+
+	Ref<ZIPReader> reader;
+	reader.instantiate();
+	REQUIRE(reader->open(path) == OK);
+
+	PackedStringArray expected_files;
+	expected_files.push_back(exact_filename);
+	CHECK(reader->get_files() == expected_files);
+	CHECK(reader->read_file(exact_filename, true) == expected_text.to_utf8_buffer());
+}
+
 } // namespace TestZip
