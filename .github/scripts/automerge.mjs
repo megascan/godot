@@ -386,7 +386,8 @@ async function blockPullRequest(github, owner, repo, pullNumber, reason, details
  * remove `merge-blocked` and re-apply `automerge` so the queue resumes.
  */
 async function maybeResumeAfterSynchronize(github, context, owner, repo, defaultBranch, { dryRun = false, logger = console, mergeablePollDelayMs = 2000 } = {}) {
-  if (context?.eventName !== "pull_request_target" || context?.payload?.action !== "synchronize") {
+  const isPullRequestEvent = context?.eventName === "pull_request" || context?.eventName === "pull_request_target";
+  if (!isPullRequestEvent || context?.payload?.action !== "synchronize") {
     return false;
   }
   const eventPr = context.payload.pull_request;
