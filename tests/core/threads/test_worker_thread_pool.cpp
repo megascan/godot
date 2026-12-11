@@ -173,4 +173,57 @@ TEST_CASE("[WorkerThreadPool] Run a yielding daemon as the only hope for other t
 	CHECK_MESSAGE(all_needed_yield, "All legit tasks should have needed the daemon yielding to run.");
 }
 
+#ifdef THREADS_ENABLED
+struct LowPriorityExitTestData {
+	Semaphore task_started;
+	Semaphore allow_finish;
+	SafeNumeric<int> completed;
+};
+
+static void static_blocking_low_prio_task(void *p_arg) {
+	LowPriorityExitTestData *data = (LowPriorityExitTestData *)p_arg;
+	data->task_started.post();
+	data->allow_finish.wait();
+	data->completed.increment();
+}
+
+static void static_deferred_low_prio_task(void *p_arg) {
+	LowPriorityExitTestData *data = (LowPriorityExitTestData *)p_arg;
+	data->completed.increment();
+}
+
+static void static_release_gate_thread(void *p_arg) {
+	LowPriorityExitTestData *data = (LowPriorityExitTestData *)p_arg;
+	OS::get_singleton()->delay_usec(10000);
+	data->allow_finish.post();
+}
+
+TEST_CASE("[WorkerThreadPool] Exit languages threads after deferred low-priority tasks drain") {
+	for (int iteration = 0; iteration < 5; iteration++) {
+		WorkerThreadPool pool(false);
+		pool.init(4, 0.25f);
+
+		LowPriorityExitTestData data;
+		WorkerThreadPool::TaskID t1 = pool.add_native_task(static_blocking_low_prio_task, &data, false);
+		data.task_started.wait();
+
+		WorkerThreadPool::TaskID t2 = pool.add_native_task(static_deferred_low_prio_task, &data, false);
+		WorkerThreadPool::TaskID t3 = pool.add_native_task(static_deferred_low_prio_task, &data, false);
+
+		Thread releaser;
+		releaser.start(static_release_gate_thread, &data);
+
+		pool.exit_languages_threads();
+		releaser.wait_to_finish();
+
+		CHECK(pool.wait_for_task_completion(t1) == OK);
+		CHECK(pool.wait_for_task_completion(t2) == OK);
+		CHECK(pool.wait_for_task_completion(t3) == OK);
+		CHECK(data.completed.get() == 3);
+
+		pool.finish();
+	}
+}
+#endif
+
 } // namespace TestWorkerThreadPool
