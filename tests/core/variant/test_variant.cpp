@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_variant)
 
+#include "core/object/class_db.h"
 #include "core/variant/variant.h"
 #include "core/variant/variant_parser.h"
 
@@ -2464,6 +2465,163 @@ TEST_CASE("[Variant] Operator NOT") {
 		REQUIRE_EQ(result.get_type(), Variant::BOOL);
 		CHECK_EQ(!value.booleanize(), result.operator bool());
 	}
+}
+
+class _TestVariantToStringMutator : public Object {
+	GDCLASS(_TestVariantToStringMutator, Object);
+
+public:
+	enum Action {
+		ACTION_NONE,
+		ACTION_CLEAR,
+		ACTION_SHRINK,
+		ACTION_APPEND,
+	};
+
+private:
+	Array *target_array = nullptr;
+	String text;
+	Action action = ACTION_NONE;
+	int param = 0;
+
+protected:
+	String _to_string() override {
+		if (target_array != nullptr) {
+			switch (action) {
+				case ACTION_NONE:
+					break;
+				case ACTION_CLEAR:
+					target_array->clear();
+					break;
+				case ACTION_SHRINK:
+					target_array->resize(param);
+					break;
+				case ACTION_APPEND:
+					for (int i = 0; i < param; i++) {
+						target_array->push_back("extra");
+					}
+					break;
+			}
+		}
+		return text;
+	}
+
+public:
+	void configure(Array *p_target_array, const String &p_text, Action p_action = ACTION_NONE, int p_param = 0) {
+		target_array = p_target_array;
+		text = p_text;
+		action = p_action;
+		param = p_param;
+	}
+};
+
+class _TestVariantRidMutator : public Object {
+	GDCLASS(_TestVariantRidMutator, Object);
+
+	Array *target_array = nullptr;
+	RID rid;
+	int resize_to = -1;
+
+protected:
+	static void _bind_methods() {
+		ClassDB::bind_method(D_METHOD("get_rid"), &_TestVariantRidMutator::get_rid);
+	}
+
+public:
+	void configure(Array *p_target_array, RID p_rid, int p_resize_to = -1) {
+		target_array = p_target_array;
+		rid = p_rid;
+		resize_to = p_resize_to;
+	}
+
+	RID get_rid() {
+		if (target_array != nullptr) {
+			target_array->clear();
+			if (resize_to >= 0) {
+				target_array->resize(resize_to);
+			}
+		}
+		return rid;
+	}
+};
+
+TEST_CASE("[Variant] Reentrant Array to PackedStringArray and Vector<RID> conversions") {
+	GDREGISTER_CLASS(_TestVariantToStringMutator);
+	GDREGISTER_CLASS(_TestVariantRidMutator);
+
+	_TestVariantToStringMutator *s1 = memnew(_TestVariantToStringMutator);
+	_TestVariantToStringMutator *s2 = memnew(_TestVariantToStringMutator);
+
+	// Variant::construct(Variant::PACKED_STRING_ARRAY, ...) with _to_string() clearing, shrinking, and appending.
+	const _TestVariantToStringMutator::Action actions[] = {
+		_TestVariantToStringMutator::ACTION_CLEAR,
+		_TestVariantToStringMutator::ACTION_SHRINK,
+		_TestVariantToStringMutator::ACTION_APPEND,
+	};
+	const int params[] = { 0, 1, 16 };
+
+	for (int i = 0; i < 3; i++) {
+		Array src = { s1, s2 };
+		s1->configure(&src, "first", actions[i], params[i]);
+		s2->configure(nullptr, "second");
+
+		Variant src_var = src;
+		const Variant *args[] = { &src_var };
+		Variant constructed;
+		Callable::CallError ce;
+		Variant::construct(Variant::PACKED_STRING_ARRAY, constructed, args, 1, ce);
+
+		REQUIRE_EQ(ce.error, Callable::CallError::CALL_OK);
+		PackedStringArray psa = constructed;
+		REQUIRE_EQ(psa.size(), 2);
+		CHECK_EQ(psa[0], "first");
+		CHECK_EQ(psa[1], "second");
+	}
+
+	// Variant::operator PackedStringArray() with _to_string() clearing, shrinking, and appending.
+	for (int i = 0; i < 3; i++) {
+		Array src = { s1, s2 };
+		s1->configure(&src, "alpha", actions[i], params[i]);
+		s2->configure(nullptr, "beta");
+
+		Variant src_var = src;
+		PackedStringArray psa = src_var.operator PackedStringArray();
+
+		REQUIRE_EQ(psa.size(), 2);
+		CHECK_EQ(psa[0], "alpha");
+		CHECK_EQ(psa[1], "beta");
+	}
+
+	// Variant::operator Vector<::RID>() with get_rid() clearing and shrinking source Array.
+	_TestVariantRidMutator *r1 = memnew(_TestVariantRidMutator);
+	_TestVariantRidMutator *r2 = memnew(_TestVariantRidMutator);
+
+	Array rid_src_clear = { r1, r2 };
+	r1->configure(&rid_src_clear, RID::from_uint64(101));
+	r2->configure(nullptr, RID::from_uint64(202));
+
+	Variant rid_var_clear = rid_src_clear;
+	Vector<RID> rids_clear = rid_var_clear.operator Vector<RID>();
+	CHECK(rid_src_clear.is_empty());
+	REQUIRE_EQ(rids_clear.size(), 2);
+	CHECK_EQ(rids_clear[0], RID::from_uint64(101));
+	CHECK_EQ(rids_clear[1], RID::from_uint64(202));
+
+	Array rid_src_shrink = { r1, r2 };
+	r1->configure(&rid_src_shrink, RID::from_uint64(303), 1);
+	r2->configure(nullptr, RID::from_uint64(404));
+
+	Variant rid_var_shrink = rid_src_shrink;
+	Vector<RID> rids_shrink = rid_var_shrink.operator Vector<RID>();
+	CHECK_EQ(rid_src_shrink.size(), 1);
+	REQUIRE_EQ(rids_shrink.size(), 2);
+	CHECK_EQ(rids_shrink[0], RID::from_uint64(303));
+	CHECK_EQ(rids_shrink[1], RID::from_uint64(404));
+
+	memdelete(s1);
+	memdelete(s2);
+	memdelete(r1);
+	memdelete(r2);
 }
 
 } // namespace TestVariant
