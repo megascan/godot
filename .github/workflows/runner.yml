@@ -1,5 +1,10 @@
 name: 🔗 GHA
-on: [push, pull_request, merge_group, workflow_dispatch]
+on:
+  push:
+    branches:
+      - master
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,14 +20,6 @@ jobs:
     if: ${{ !vars.DISABLE_GODOT_CI || github.run_attempt > 1 || github.event_name == 'workflow_dispatch' }}
     name: 📊 Static checks
     uses: ./.github/workflows/static_checks.yml
-
-  # Scoped fork PR check: single targeted Linux editor build and unit test job.
-
-  linux-pr-check:
-    name: 🐧 Linux (Fork PR)
-    needs: static-checks
-    if: github.event_name == 'pull_request' && needs.static-checks.outputs.sources-changed == 'true'
-    uses: ./.github/workflows/fork_linux_pr.yml
 
   # Second stage: Run all the builds and some of the tests (restricted to master pushes and manual runs on fork).
 

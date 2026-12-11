@@ -14,6 +14,7 @@ class Mutator:
 		if should_mutate:
 			source.clear()
 			if resize_to >= 0:
+				@warning_ignore("return_value_discarded")
 				source.resize(resize_to)
 		return rid_value
 
