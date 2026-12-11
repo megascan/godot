@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_dictionary)
 
+#include "core/object/class_db.h"
 #include "core/object/ref_counted.h"
 #include "core/variant/typed_dictionary.h"
 
@@ -748,6 +749,245 @@ TEST_CASE("[Dictionary] RefCounted value init") {
 	};
 	CHECK_EQ(tdict[0.0], Variant(a));
 	CHECK_EQ(tdict[5.0], Variant(b));
+}
+
+class _TestDictionaryMutator : public Object {
+	GDCLASS(_TestDictionaryMutator, Object);
+
+public:
+	enum Action {
+		ACTION_NONE,
+		ACTION_CLEAR,
+		ACTION_ERASE,
+		ACTION_INSERT,
+	};
+
+private:
+	Dictionary *target_dict = nullptr;
+	RID rid;
+	Action action = ACTION_NONE;
+	Variant action_key;
+	int insert_count = 0;
+
+protected:
+	static void _bind_methods() {
+		ClassDB::bind_method(D_METHOD("get_rid"), &_TestDictionaryMutator::get_rid);
+	}
+
+public:
+	void configure(Dictionary *p_target_dict, RID p_rid, Action p_action = ACTION_NONE, const Variant &p_action_key = Variant(), int p_insert_count = 0) {
+		target_dict = p_target_dict;
+		rid = p_rid;
+		action = p_action;
+		action_key = p_action_key;
+		insert_count = p_insert_count;
+	}
+
+	RID get_rid() {
+		if (target_dict != nullptr) {
+			switch (action) {
+				case ACTION_NONE:
+					break;
+				case ACTION_CLEAR:
+					target_dict->clear();
+					break;
+				case ACTION_ERASE:
+					target_dict->erase(action_key);
+					break;
+				case ACTION_INSERT:
+					for (int i = 0; i < insert_count; i++) {
+						(*target_dict)[1000 + i] = 2000 + i;
+					}
+					break;
+			}
+		}
+		return rid;
+	}
+};
+
+class _TestDictionaryPredeleteMutator : public RefCounted {
+	GDCLASS(_TestDictionaryPredeleteMutator, RefCounted);
+
+	Dictionary *target_dict = nullptr;
+
+protected:
+	void _notification(int p_what) {
+		if (p_what == NOTIFICATION_PREDELETE && target_dict != nullptr) {
+			target_dict->clear();
+		}
+	}
+
+public:
+	void set_target_dict(Dictionary *p_target_dict) {
+		target_dict = p_target_dict;
+	}
+};
+
+TEST_CASE("[Dictionary] Reentrant merge()") {
+	GDREGISTER_CLASS(_TestDictionaryMutator);
+	GDREGISTER_CLASS(_TestDictionaryPredeleteMutator);
+
+	_TestDictionaryMutator *m1 = memnew(_TestDictionaryMutator);
+	_TestDictionaryMutator *m2 = memnew(_TestDictionaryMutator);
+
+	// get_rid() clears p_dictionary during merge.
+	Dictionary src_clear;
+	src_clear["a"] = m1;
+	src_clear["b"] = m2;
+	m1->configure(&src_clear, RID::from_uint64(1), _TestDictionaryMutator::ACTION_CLEAR);
+	m2->configure(nullptr, RID::from_uint64(2));
+
+	Dictionary target_rid;
+	target_rid.set_typed(Variant::STRING, StringName(), Variant(), Variant::RID, StringName(), Variant());
+	target_rid.merge(src_clear, true);
+
+	CHECK(src_clear.is_empty());
+	CHECK_EQ(target_rid.size(), 2);
+	CHECK_EQ(target_rid["a"], Variant(RID::from_uint64(1)));
+	CHECK_EQ(target_rid["b"], Variant(RID::from_uint64(2)));
+
+	// get_rid() erases the next entry from p_dictionary during merge.
+	Dictionary src_erase;
+	src_erase["x"] = m1;
+	src_erase["y"] = m2;
+	m1->configure(&src_erase, RID::from_uint64(3), _TestDictionaryMutator::ACTION_ERASE, "y");
+	m2->configure(nullptr, RID::from_uint64(4));
+
+	Dictionary target_erase;
+	target_erase.set_typed(Variant::STRING, StringName(), Variant(), Variant::RID, StringName(), Variant());
+	target_erase.merge(src_erase, true);
+
+	CHECK_FALSE(src_erase.has("y"));
+	CHECK_EQ(target_erase.size(), 2);
+	CHECK_EQ(target_erase["x"], Variant(RID::from_uint64(3)));
+	CHECK_EQ(target_erase["y"], Variant(RID::from_uint64(4)));
+
+	// RefCounted NOTIFICATION_PREDELETE clears p_dictionary when overwritten with p_overwrite = true.
+	Dictionary src_predelete;
+	src_predelete["k1"] = 10;
+	src_predelete["k2"] = 20;
+
+	Dictionary target_predelete;
+	{
+		Ref<_TestDictionaryPredeleteMutator> guard = memnew(_TestDictionaryPredeleteMutator);
+		guard->set_target_dict(&src_predelete);
+		target_predelete["k1"] = guard;
+	}
+	target_predelete.merge(src_predelete, true);
+
+	CHECK(src_predelete.is_empty());
+	CHECK_EQ(target_predelete.size(), 2);
+	CHECK_EQ(target_predelete["k1"], Variant(10));
+	CHECK_EQ(target_predelete["k2"], Variant(20));
+
+	// Self-merge remains safe.
+	Dictionary self_dict;
+	self_dict["k1"] = 1;
+	self_dict["k2"] = 2;
+	self_dict.merge(self_dict, true);
+	CHECK_EQ(self_dict.size(), 2);
+	CHECK_EQ(self_dict["k1"], Variant(1));
+	CHECK_EQ(self_dict["k2"], Variant(2));
+
+	// Empty merge does not modify target.
+	Dictionary empty_dict;
+	self_dict.merge(empty_dict, true);
+	CHECK_EQ(self_dict.size(), 2);
+
+	memdelete(m1);
+	memdelete(m2);
+}
+
+TEST_CASE("[Dictionary] Reentrant assign() and typed constructor") {
+	GDREGISTER_CLASS(_TestDictionaryMutator);
+
+	_TestDictionaryMutator *m1 = memnew(_TestDictionaryMutator);
+	_TestDictionaryMutator *m2 = memnew(_TestDictionaryMutator);
+
+	// get_rid() clears p_dictionary during value conversion.
+	Dictionary src_clear;
+	src_clear["a"] = m1;
+	src_clear["b"] = m2;
+	m1->configure(&src_clear, RID::from_uint64(11), _TestDictionaryMutator::ACTION_CLEAR);
+	m2->configure(nullptr, RID::from_uint64(22));
+
+	Dictionary target_val_rid;
+	target_val_rid.set_typed(Variant::STRING, StringName(), Variant(), Variant::RID, StringName(), Variant());
+	target_val_rid.assign(src_clear);
+
+	CHECK(src_clear.is_empty());
+	CHECK_EQ(target_val_rid.size(), 2);
+	CHECK_EQ(target_val_rid["a"], Variant(RID::from_uint64(11)));
+	CHECK_EQ(target_val_rid["b"], Variant(RID::from_uint64(22)));
+
+	// get_rid() erases an entry during key conversion; value loop still reads snapshotted values aligned with keys.
+	Dictionary src_erase_key;
+	src_erase_key[m1] = 100;
+	src_erase_key[m2] = 200;
+	m1->configure(&src_erase_key, RID::from_uint64(33), _TestDictionaryMutator::ACTION_ERASE, m2);
+	m2->configure(nullptr, RID::from_uint64(44));
+
+	Dictionary target_key_rid;
+	target_key_rid.set_typed(Variant::RID, StringName(), Variant(), Variant::INT, StringName(), Variant());
+	target_key_rid.assign(src_erase_key);
+
+	CHECK_FALSE(src_erase_key.has(m2));
+	CHECK_EQ(target_key_rid.size(), 2);
+	CHECK_EQ(target_key_rid[RID::from_uint64(33)], Variant(100));
+	CHECK_EQ(target_key_rid[RID::from_uint64(44)], Variant(200));
+
+	// get_rid() inserts entries into p_dictionary during conversion (growing source beyond initial size).
+	Dictionary src_insert;
+	src_insert[m1] = 1;
+	src_insert[m2] = 2;
+	m1->configure(&src_insert, RID::from_uint64(55), _TestDictionaryMutator::ACTION_INSERT, Variant(), 32);
+	m2->configure(nullptr, RID::from_uint64(66));
+
+	target_key_rid.assign(src_insert);
+
+	CHECK_EQ(src_insert.size(), 34);
+	CHECK_EQ(target_key_rid.size(), 2);
+	CHECK_EQ(target_key_rid[RID::from_uint64(55)], Variant(1));
+	CHECK_EQ(target_key_rid[RID::from_uint64(66)], Variant(2));
+
+	// Typed Dictionary constructor delegates to assign() and is protected against reentrant mutation.
+	Dictionary src_ctor;
+	src_ctor[m1] = 7;
+	src_ctor[m2] = 8;
+	m1->configure(&src_ctor, RID::from_uint64(77), _TestDictionaryMutator::ACTION_CLEAR);
+	m2->configure(nullptr, RID::from_uint64(88));
+
+	Dictionary constructed(src_ctor, Variant::RID, StringName(), Variant(), Variant::INT, StringName(), Variant());
+	CHECK(src_ctor.is_empty());
+	CHECK_EQ(constructed.size(), 2);
+	CHECK_EQ(constructed[RID::from_uint64(77)], Variant(7));
+	CHECK_EQ(constructed[RID::from_uint64(88)], Variant(8));
+
+	// Post-mutation conversion error leaves target Dictionary unchanged.
+	Dictionary src_err;
+	src_err["ok"] = m1;
+	src_err["bad"] = "not_a_rid";
+	m1->configure(&src_err, RID::from_uint64(99), _TestDictionaryMutator::ACTION_CLEAR);
+
+	ERR_PRINT_OFF;
+	target_val_rid.assign(src_err);
+	ERR_PRINT_ON;
+
+	CHECK(src_err.is_empty());
+	CHECK_EQ(target_val_rid.size(), 2);
+	CHECK_EQ(target_val_rid["a"], Variant(RID::from_uint64(11)));
+	CHECK_EQ(target_val_rid["b"], Variant(RID::from_uint64(22)));
+
+	// Self-assign and empty source assign remain safe.
+	target_val_rid.assign(target_val_rid);
+	CHECK_EQ(target_val_rid.size(), 2);
+
+	Dictionary empty_untyped;
+	target_val_rid.assign(empty_untyped);
+	CHECK(target_val_rid.is_empty());
+
+	memdelete(m1);
+	memdelete(m2);
 }
 
 } // namespace TestDictionary
