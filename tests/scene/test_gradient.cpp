@@ -141,4 +141,56 @@ TEST_CASE("[Gradient] Custom gradient (points specified out-of-order)") {
 			"Custom out-of-order gradient should return the expected interpolated value at offset 0.1 after removing point at index 0.");
 }
 
+TEST_CASE("[Gradient] Remove point on unsorted gradient") {
+	// Adding a point marks the gradient as unsorted; remove_point() must sort before indexing.
+	{
+		Ref<Gradient> gradient = memnew(Gradient);
+		gradient->add_point(0.5, Color(1, 0, 0));
+		gradient->remove_point(1);
+
+		CHECK_MESSAGE(
+				gradient->get_point_count() == 2,
+				"Gradient should contain two points after adding a midpoint and removing index 1.");
+		CHECK_MESSAGE(
+				gradient->get_offset(0) == doctest::Approx(0.0),
+				"First remaining stop should have offset 0.0.");
+		CHECK_MESSAGE(
+				gradient->get_color(0).is_equal_approx(Color(0, 0, 0)),
+				"First remaining stop should be black.");
+		CHECK_MESSAGE(
+				gradient->get_offset(1) == doctest::Approx(1.0),
+				"Second remaining stop should have offset 1.0.");
+		CHECK_MESSAGE(
+				gradient->get_color(1).is_equal_approx(Color(1, 1, 1)),
+				"Second remaining stop should be white.");
+	}
+
+	// Setting unsorted offsets via set_offsets() and set_colors() and immediately removing index 0.
+	{
+		Ref<Gradient> gradient = memnew(Gradient);
+		Vector<float> offsets = { 0.5, 0.0, 1.0 };
+		Vector<Color> colors = { Color(0, 1, 0), Color(1, 0, 0), Color(0, 0, 1) };
+
+		gradient->set_offsets(offsets);
+		gradient->set_colors(colors);
+		gradient->remove_point(0);
+
+		CHECK_MESSAGE(
+				gradient->get_point_count() == 2,
+				"Gradient should contain two points after removing index 0 from unsorted offsets.");
+		CHECK_MESSAGE(
+				gradient->get_offset(0) == doctest::Approx(0.5),
+				"First remaining stop should have offset 0.5.");
+		CHECK_MESSAGE(
+				gradient->get_color(0).is_equal_approx(Color(0, 1, 0)),
+				"First remaining stop should be green.");
+		CHECK_MESSAGE(
+				gradient->get_offset(1) == doctest::Approx(1.0),
+				"Second remaining stop should have offset 1.0.");
+		CHECK_MESSAGE(
+				gradient->get_color(1).is_equal_approx(Color(0, 0, 1)),
+				"Second remaining stop should be blue.");
+	}
+}
+
 } // namespace TestGradient
