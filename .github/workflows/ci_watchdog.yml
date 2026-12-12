@@ -1,0 +1,132 @@
+name: CI Watchdog (Unchecked PRs)
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Evaluate unchecked PRs without dispatching workflows or writing statuses
+        required: false
+        default: false
+        type: boolean
+      max_dispatches:
+        description: Maximum number of PRs to dispatch in this cycle (default 5)
+        required: false
+        default: "5"
+        type: string
+      grace_minutes:
+        description: Grace window in minutes before dispatching (default 5)
+        required: false
+        default: "5"
+        type: string
+      pr_number:
+        description: Optional specific PR number to evaluate
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: write
+  actions: write
+
+concurrency:
+  group: ci-watchdog-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Dispatch verification for unchecked PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Always check out the trusted default branch; never check out untrusted PR head code.
+      - name: Checkout trusted default branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Generate scoped GitHub App token
+        id: app-token
+        if: ${{ vars.AUTOMERGE_APP_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Scan unchecked PRs and dispatch pr_verify.yml
+        uses: actions/github-script@v7
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_ID_CONFIGURED: ${{ vars.AUTOMERGE_APP_ID != '' }}
+          APP_TOKEN_OUTCOME: ${{ steps.app-token.outcome }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          INPUT_MAX_DISPATCHES: ${{ inputs.max_dispatches || '5' }}
+          INPUT_GRACE_MINUTES: ${{ inputs.grace_minutes || '5' }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number || '' }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const {
+              runCiWatchdog,
+              createAppDispatchClient,
+              DEFAULT_GRACE_WINDOW_MINUTES,
+              DEFAULT_MAX_DISPATCHES,
+            } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/ci_watchdog.mjs`);
+
+            const dryRun = context.eventName === "workflow_dispatch" && process.env.INPUT_DRY_RUN === "true";
+            const parsedMax = Number.parseInt(process.env.INPUT_MAX_DISPATCHES || "", 10);
+            const maxDispatches = Number.isFinite(parsedMax) ? parsedMax : DEFAULT_MAX_DISPATCHES;
+            const parsedGrace = Number.parseInt(process.env.INPUT_GRACE_MINUTES || "", 10);
+            const graceWindowMinutes = Number.isFinite(parsedGrace) ? parsedGrace : DEFAULT_GRACE_WINDOW_MINUTES;
+            const rawPrNumber = (process.env.INPUT_PR_NUMBER || "").trim();
+            const targetPrNumber = rawPrNumber ? Number.parseInt(rawPrNumber, 10) : null;
+            if (rawPrNumber && (!Number.isInteger(targetPrNumber) || targetPrNumber <= 0)) {
+              core.setFailed(`Invalid pr_number input: "${rawPrNumber}"`);
+              return;
+            }
+
+            const appToken = (process.env.APP_TOKEN || "").trim();
+            let appTokenError = "";
+            if (!appToken) {
+              if (process.env.APP_ID_CONFIGURED !== "true") {
+                appTokenError = "vars.AUTOMERGE_APP_ID is not configured";
+              } else if (process.env.APP_TOKEN_OUTCOME === "failure") {
+                appTokenError = "Failed to mint GitHub App token from AUTOMERGE_APP_ID / AUTOMERGE_APP_PRIVATE_KEY";
+              } else {
+                appTokenError = "Scoped GitHub App token was not generated";
+              }
+            }
+
+            const dispatchGithub = appToken
+              ? createAppDispatchClient(appToken, { apiUrl: process.env.GITHUB_API_URL })
+              : null;
+
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+
+            const summary = await runCiWatchdog({
+              github,
+              dispatchGithub,
+              context,
+              appTokenError,
+              graceWindowMinutes,
+              maxDispatches,
+              targetPrNumber,
+              dryRun,
+              runUrl,
+              logger: core,
+            });
+
+            core.info(`CI watchdog summary: ${JSON.stringify(summary)}`);
+            if (summary.failed > 0) {
+              const failures = summary.actions
+                .filter((a) => a.action === "dispatch-failed")
+                .map((a) => `PR #${a.pr}: ${a.error}`)
+                .join("; ");
+              core.setFailed(`CI watchdog failed to dispatch verification for ${summary.failed} PR(s): ${failures}`);
+            }
