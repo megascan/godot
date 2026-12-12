@@ -78,9 +78,12 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 \****************************************************************************/
 
 #include <cstdlib>
-#include <locale>
 
 #include "PpContext.h"
+
+#if !GLSLANG_PP_USE_FROM_CHARS
+#include <locale>
+#endif
 
 namespace glslang {
 
@@ -96,7 +99,9 @@ TPpContext::TPpContext(TParseContextBase& pc, const std::string& rootFileName, T
         elseSeen[elsetracker] = false;
     elsetracker = 0;
 
+#if !GLSLANG_PP_USE_FROM_CHARS
     strtodStream.imbue(std::locale::classic());
+#endif
 }
 
 TPpContext::~TPpContext()

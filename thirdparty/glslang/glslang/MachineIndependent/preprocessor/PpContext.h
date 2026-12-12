@@ -79,9 +79,18 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #ifndef PPCONTEXT_H
 #define PPCONTEXT_H
 
+#include <charconv>
 #include <stack>
 #include <unordered_map>
 #include <sstream>
+
+#ifndef GLSLANG_PP_USE_FROM_CHARS
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define GLSLANG_PP_USE_FROM_CHARS 1
+#else
+#define GLSLANG_PP_USE_FROM_CHARS 0
+#endif
+#endif
 
 #include "../ParseHelper.h"
 #include "PpTokens.h"
@@ -754,7 +763,9 @@ protected:
     std::stack<TShader::Includer::IncludeResult*> includeStack;
     std::string currentSourceFile;
 
+#if !GLSLANG_PP_USE_FROM_CHARS
     std::istringstream strtodStream;
+#endif
     bool disableEscapeSequences;
     // True if we're skipping a section enclosed by #if/#ifdef/#elif/#else which was evaluated to
     // be inactive, e.g. #if 0

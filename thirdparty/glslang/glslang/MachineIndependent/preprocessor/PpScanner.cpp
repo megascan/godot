@@ -342,10 +342,18 @@ int TPpContext::lFloatConst(int len, int ch, TPpToken* ppToken)
             numstr.pop_back();
 
         // use platform library
+#if GLSLANG_PP_USE_FROM_CHARS
+        const char* first = numstr.data();
+        const char* last = first + numstr.size();
+        const auto res = std::from_chars(first, last, ppToken->dval);
+        const bool parseFailed = res.ec != std::errc() || res.ptr != last;
+#else
         strtodStream.clear();
         strtodStream.str(numstr.c_str());
         strtodStream >> ppToken->dval;
-        if (strtodStream.fail()) {
+        const bool parseFailed = strtodStream.fail();
+#endif
+        if (parseFailed) {
             // Assume failure combined with a large exponent was overflow, in
             // an attempt to set INF.
             if (!negativeExponent && exponent + numWholeNumberDigits > 300)
