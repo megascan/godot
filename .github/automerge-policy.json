@@ -1,0 +1,24 @@
+{
+  "sensitivePaths": [
+    ".github/workflows/**",
+    ".github/scripts/**",
+    ".github/actions/**",
+    ".github/automerge-policy.json",
+    ".github/CODEOWNERS",
+    "SConstruct",
+    "SCsub",
+    "**/SCsub",
+    "core/crypto/**",
+    "modules/mbedtls/**"
+  ],
+  "maxLowRiskChangedFiles": 15,
+  "maxLowRiskDiffLines": 500,
+  "requiredChecks": [
+    "*Code style, file formatting, and docs*"
+  ],
+  "checkGracePeriodMinutes": 15,
+  "ignoreCheckNames": [
+    "automerge",
+    "Automerge Queue"
+  ]
+}
