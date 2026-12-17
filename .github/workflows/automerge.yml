@@ -3,6 +3,7 @@ name: Automerge Queue
 on:
   pull_request_target:
     types:
+      - opened
       - labeled
       - unlabeled
       - ready_for_review
@@ -14,10 +15,12 @@ on:
   check_suite:
     types:
       - completed
+  schedule:
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Evaluate the queue without updating or merging PRs
+        description: Evaluate triage and queue without mutating labels or merging PRs
         required: false
         default: false
         type: boolean
@@ -27,50 +30,15 @@ permissions:
   pull-requests: write
   checks: read
 
-concurrency:
-  group: automerge-queue-${{ github.repository }}
-  cancel-in-progress: false
-
 jobs:
   automerge:
     name: Automerge Queue
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    if: >-
-      github.event_name != 'pull_request_target' ||
-      (
-        github.event.pull_request.draft == false &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        (
-          (github.event.action == 'labeled' && (github.event.label.name == 'automerge' || startsWith(github.event.label.name, 'merge-wave-'))) ||
-          (github.event.action == 'unlabeled' && (github.event.label.name == 'merge-blocked' || startsWith(github.event.label.name, 'merge-wave-'))) ||
-          github.event.action == 'ready_for_review' ||
-          github.event.action == 'synchronize' ||
-          github.event.action == 'reopened'
-        )
-      )
-    steps:
-      # Always check out the trusted default branch; never check out untrusted PR head code.
-      - name: Checkout trusted default branch
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-
-      - name: Generate scoped GitHub App token (optional)
-        id: app-token
-        if: ${{ vars.AUTOMERGE_APP_ID != '' }}
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.AUTOMERGE_APP_ID }}
-          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
-
-      - name: Process staged wave automerge queue
-        uses: actions/github-script@v7
-        with:
-          github-token: ${{ steps.app-token.outputs.token || github.token }}
-          script: |
-            const { runAutomergeQueue } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/automerge.mjs`);
-            const dryRun = context.eventName === "workflow_dispatch" && context.payload.inputs?.dry_run === "true";
-            const actions = await runAutomergeQueue({ github, context, dryRun });
-            core.info(`Automerge queue summary: ${JSON.stringify(actions)}`);
+    # Pinned to an immutable commit SHA of megascan/Asgard for supply-chain safety.
+    uses: megascan/Asgard/.github/workflows/automerge-reusable.yml@5beaf45a835681cabbe3439568329450275aecb3
+    with:
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      policy_path: .github/automerge-policy.json
+      workflow_ref: 5beaf45a835681cabbe3439568329450275aecb3
+    secrets:
+      AUTOMERGE_APP_PRIVATE_KEY: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+      AUTOMERGE_WORKFLOW_TOKEN: ${{ secrets.AUTOMERGE_WORKFLOW_TOKEN }}
