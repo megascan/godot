@@ -1198,27 +1198,7 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	}
 
 	// Setup fog variables.
-	sky_scene_state.ubo.volumetric_fog_enabled = false;
-	if (p_render_data->render_buffers->has_custom_data(RB_SCOPE_FOG)) {
-		Ref<RendererRD::Fog::VolumetricFog> fog = p_render_data->render_buffers->get_custom_data(RB_SCOPE_FOG);
-		sky_scene_state.ubo.volumetric_fog_enabled = true;
-
-		float fog_end = fog->length;
-		if (fog_end > 0.0) {
-			sky_scene_state.ubo.volumetric_fog_inv_length = 1.0 / fog_end;
-		} else {
-			sky_scene_state.ubo.volumetric_fog_inv_length = 1.0;
-		}
-
-		float fog_detail_spread = fog->spread; // Reverse lookup.
-		if (fog_detail_spread > 0.0) {
-			sky_scene_state.ubo.volumetric_fog_detail_spread = 1.0 / fog_detail_spread;
-		} else {
-			sky_scene_state.ubo.volumetric_fog_detail_spread = 1.0;
-		}
-
-		sky_scene_state.fog_uniform_set = fog->sky_uniform_set;
-	}
+	_update_volumetric_fog_state(p_render_data->render_buffers);
 
 	sky_scene_state.view_count = p_render_data->scene_data->view_count;
 	sky_scene_state.cam_transform = p_render_data->scene_data->cam_transform;
@@ -1277,6 +1257,49 @@ void SkyRD::setup_sky(const RenderDataRD *p_render_data, const Size2i p_screen_s
 	sky_scene_state.ubo.fog_use_legacy_blending = RendererSceneRenderRD::get_singleton()->fog_use_legacy_blending_get();
 
 	RD::get_singleton()->buffer_update(sky_scene_state.uniform_buffer, 0, sizeof(SkySceneState::UBO), &sky_scene_state.ubo);
+}
+
+bool SkyRD::_update_volumetric_fog_state(Ref<RenderSceneBuffersRD> p_render_buffers) {
+	uint32_t prev_volumetric_fog_enabled = sky_scene_state.ubo.volumetric_fog_enabled;
+	float prev_volumetric_fog_inv_length = sky_scene_state.ubo.volumetric_fog_inv_length;
+	float prev_volumetric_fog_detail_spread = sky_scene_state.ubo.volumetric_fog_detail_spread;
+
+	sky_scene_state.ubo.volumetric_fog_enabled = false;
+	sky_scene_state.fog_uniform_set = RID();
+
+	if (p_render_buffers->has_custom_data(RB_SCOPE_FOG)) {
+		Ref<RendererRD::Fog::VolumetricFog> fog = p_render_buffers->get_custom_data(RB_SCOPE_FOG);
+		sky_scene_state.ubo.volumetric_fog_enabled = true;
+
+		float fog_end = fog->length;
+		if (fog_end > 0.0) {
+			sky_scene_state.ubo.volumetric_fog_inv_length = 1.0 / fog_end;
+		} else {
+			sky_scene_state.ubo.volumetric_fog_inv_length = 1.0;
+		}
+
+		float fog_detail_spread = fog->spread; // Reverse lookup.
+		if (fog_detail_spread > 0.0) {
+			sky_scene_state.ubo.volumetric_fog_detail_spread = 1.0 / fog_detail_spread;
+		} else {
+			sky_scene_state.ubo.volumetric_fog_detail_spread = 1.0;
+		}
+
+		sky_scene_state.fog_uniform_set = fog->sky_uniform_set;
+	}
+
+	return prev_volumetric_fog_enabled != sky_scene_state.ubo.volumetric_fog_enabled ||
+			(sky_scene_state.ubo.volumetric_fog_enabled &&
+					(prev_volumetric_fog_inv_length != sky_scene_state.ubo.volumetric_fog_inv_length ||
+							prev_volumetric_fog_detail_spread != sky_scene_state.ubo.volumetric_fog_detail_spread));
+}
+
+void SkyRD::update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers) {
+	ERR_FAIL_COND(p_render_buffers.is_null());
+
+	if (_update_volumetric_fog_state(p_render_buffers)) {
+		RD::get_singleton()->buffer_update(sky_scene_state.uniform_buffer, 0, sizeof(SkySceneState::UBO), &sky_scene_state.ubo);
+	}
 }
 
 void SkyRD::update_radiance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_env, const Vector3 &p_global_pos, double p_time, float p_luminance_multiplier, float p_brightness_multiplier) {
