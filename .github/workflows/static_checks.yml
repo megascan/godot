@@ -1,6 +1,17 @@
 name: 📊 Static Checks
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: Optional git ref or commit SHA to check out
+        required: false
+        default: ""
+        type: string
+      base-sha:
+        description: Optional base commit SHA for changed-files and prek diff range
+        required: false
+        default: ""
+        type: string
     outputs:
       changed-files:
         description: A list of changed files, pre-filtered for parsing by clangd-tidy.
@@ -22,6 +33,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref || '' }}
           fetch-depth: 0 # Treeless clone. Slightly less performant than a shallow clone, but makes finding diffs instantaneous.
           filter: tree:0 # See: https://github.blog/open-source/git/get-up-to-speed-with-partial-clone-and-shallow-clone/
 
@@ -38,13 +50,16 @@ jobs:
           separator: '" "' # To account for paths with spaces, ensure our items are split by quotes internally.
           skip_initial_fetch: true
           files_yaml_from_source_file: .github/changed_files.yml
+          base_sha: ${{ inputs.base-sha || '' }}
+          sha: ${{ inputs.ref || '' }}
 
       - name: Style checks via prek
         uses: j178/prek-action@v3.0.0
         env:
           FROM_REF: >-
-            ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha
-            || github.event.before != '0000000000000000000000000000000000000000' && github.event.before
+            ${{ inputs.base-sha
+            || (github.event_name == 'pull_request' && github.event.pull_request.base.sha)
+            || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before)
             || 'HEAD~1' }}
         with:
           extra-args: --from-ref ${{ env.FROM_REF }}
