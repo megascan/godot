@@ -182,7 +182,7 @@ void OS_Unix::finalize_core() {
 		temp_libraries.clear();
 	}
 	for (const String &path : remaining_temp_libraries) {
-		DirAccess::remove_absolute(path);
+		::unlink(path.utf8().get_data());
 	}
 
 	memdelete(process_map);
@@ -1041,19 +1041,22 @@ Error OS_Unix::open_dynamic_library(const String &p_path, void *&p_library_handl
 	if (p_data != nullptr && p_data->generate_temp_files) {
 		String temp_path;
 		Error copy_err = _copy_to_temp_library(path, temp_path);
-		if (copy_err != OK) {
+		if (copy_err == OK) {
+			load_path = temp_path;
+			using_temp_file = true;
+		} else if (copy_err == ERR_UNAUTHORIZED) {
+			WARN_PRINT(vformat("Can't create temporary copy of dynamic library '%s' in read-only directory; falling back to loading directly (hot-reload truncation protection is inactive).", path));
+		} else {
 			p_library_handle = nullptr;
 			ERR_FAIL_V_MSG(ERR_CANT_CREATE, vformat("Can't create temporary copy of dynamic library '%s' (error %d).", path, copy_err));
 		}
-		load_path = temp_path;
-		using_temp_file = true;
 	}
 
 	p_library_handle = dlopen(load_path.utf8().get_data(), GODOT_DLOPEN_MODE);
 	if (!p_library_handle) {
 		const char *err = dlerror();
 		if (using_temp_file) {
-			DirAccess::remove_absolute(load_path);
+			::unlink(load_path.utf8().get_data());
 		}
 		ERR_FAIL_V_MSG(ERR_CANT_OPEN, vformat("Can't open dynamic library: %s. Error: %s.", p_path, err ? err : ""));
 	}
@@ -1080,6 +1083,9 @@ Error OS_Unix::_copy_to_temp_library(const String &p_source_path, String &r_temp
 
 	int dst_fd = mkstemp(temp_path_utf8.ptrw());
 	if (dst_fd == -1) {
+		if (errno == EACCES || errno == EROFS || errno == EPERM) {
+			return ERR_UNAUTHORIZED;
+		}
 		return ERR_CANT_CREATE;
 	}
 
@@ -1162,7 +1168,7 @@ void OS_Unix::_remove_temp_library(void *p_library_handle) {
 		}
 	}
 	if (!path.is_empty()) {
-		DirAccess::remove_absolute(path);
+		::unlink(path.utf8().get_data());
 	}
 }
 

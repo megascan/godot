@@ -37,6 +37,8 @@ TEST_FORCE_LINK(test_os)
 #ifdef LINUXBSD_ENABLED
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
+#include "core/object/object.h"
+#include "drivers/unix/dir_access_unix.h"
 #include "tests/test_utils.h"
 
 #include <sys/stat.h>
@@ -210,6 +212,30 @@ TEST_CASE("[OS] Execute") {
 }
 
 #ifdef LINUXBSD_ENABLED
+class CountingDirAccessUnix : public DirAccessUnix {
+public:
+	static inline int created_count = 0;
+
+	CountingDirAccessUnix() {
+		created_count++;
+	}
+};
+
+struct ScopedDirAccessCounter {
+	ScopedDirAccessCounter() {
+		CountingDirAccessUnix::created_count = 0;
+		DirAccess::make_default<CountingDirAccessUnix>(DirAccess::ACCESS_RESOURCES);
+		DirAccess::make_default<CountingDirAccessUnix>(DirAccess::ACCESS_USERDATA);
+		DirAccess::make_default<CountingDirAccessUnix>(DirAccess::ACCESS_FILESYSTEM);
+	}
+
+	~ScopedDirAccessCounter() {
+		DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_RESOURCES);
+		DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_USERDATA);
+		DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_FILESYSTEM);
+	}
+};
+
 static Vector<String> _find_temp_library_files(const String &p_dir_path, const String &p_lib_filename) {
 	Vector<String> matches;
 	Ref<DirAccess> dir = DirAccess::open(p_dir_path);
@@ -290,11 +316,23 @@ TEST_CASE("[OS] Dynamic library temp files on Linux") {
 		data.generate_temp_files = true;
 
 		ERR_PRINT_OFF;
-		Error err = OS::get_singleton()->open_dynamic_library(invalid_lib_path, handle, &data);
+		Error err = OK;
+		int object_count_before = 0;
+		int object_count_after = 0;
+		int dir_access_created = 0;
+		{
+			ScopedDirAccessCounter dir_counter;
+			object_count_before = ObjectDB::get_object_count();
+			err = OS::get_singleton()->open_dynamic_library(invalid_lib_path, handle, &data);
+			object_count_after = ObjectDB::get_object_count();
+			dir_access_created = CountingDirAccessUnix::created_count;
+		}
 		ERR_PRINT_ON;
 
 		CHECK_EQ(err, ERR_CANT_OPEN);
 		CHECK_EQ(handle, nullptr);
+		CHECK_EQ(dir_access_created, 0);
+		CHECK_EQ(object_count_after, object_count_before);
 		CHECK(_find_temp_library_files(test_dir, invalid_lib_filename).is_empty());
 
 		DirAccess::remove_absolute(invalid_lib_path);
@@ -320,8 +358,9 @@ TEST_CASE("[OS] Dynamic library temp files on Linux") {
 			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
 		}
 
-		// 2b. Read-only directory with generate_temp_files = true must fail safely
-		// instead of falling back to dlopen on the original library.
+		// 2b. Read-only directory with generate_temp_files = true should fall back
+		// to direct dlopen with a warning, set r_resolved_path, resolve symbols,
+		// and leave no temp files.
 		if (geteuid() != 0) {
 			String ro_dir = test_dir.path_join("readonly_dir");
 			REQUIRE_EQ(DirAccess::make_dir_recursive_absolute(ro_dir), OK);
@@ -339,9 +378,18 @@ TEST_CASE("[OS] Dynamic library temp files on Linux") {
 			Error err = OS::get_singleton()->open_dynamic_library(ro_lib_path, handle, &data);
 			ERR_PRINT_ON;
 
-			CHECK_EQ(err, ERR_CANT_CREATE);
-			CHECK_EQ(handle, nullptr);
-			CHECK(resolved_path.is_empty());
+			REQUIRE_EQ(err, OK);
+			REQUIRE_NE(handle, nullptr);
+			CHECK_EQ(resolved_path, ro_lib_path);
+			CHECK(_find_temp_library_files(ro_dir, lib_filename).is_empty());
+
+			void *sym = nullptr;
+			REQUIRE_EQ(OS::get_singleton()->get_dynamic_library_symbol_handle(handle, "godot_test_dynlib_value", sym, false), OK);
+			REQUIRE_NE(sym, nullptr);
+			using TestFn = int (*)();
+			CHECK_EQ(reinterpret_cast<TestFn>(sym)(), 42);
+
+			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
 			CHECK(_find_temp_library_files(ro_dir, lib_filename).is_empty());
 
 			REQUIRE_EQ(::chmod(ro_dir.utf8().get_data(), 0755), 0);
@@ -410,7 +458,24 @@ TEST_CASE("[OS] Dynamic library temp files on Linux") {
 			using TestFn = int (*)();
 			CHECK_EQ(reinterpret_cast<TestFn>(sym)(), 42);
 
-			CHECK_EQ(OS::get_singleton()->close_dynamic_library(handle), OK);
+			// Closing must remove the temp file via POSIX unlink without instantiating DirAccess or growing ObjectDB.
+			Error close_err = FAILED;
+			int object_count_before = 0;
+			int object_count_after = 0;
+			int dir_access_created = 0;
+			bool temp_exists_after_close = true;
+			{
+				ScopedDirAccessCounter dir_counter;
+				object_count_before = ObjectDB::get_object_count();
+				close_err = OS::get_singleton()->close_dynamic_library(handle);
+				object_count_after = ObjectDB::get_object_count();
+				dir_access_created = CountingDirAccessUnix::created_count;
+				temp_exists_after_close = (::access(temp_files[0].utf8().get_data(), F_OK) == 0);
+			}
+			CHECK_EQ(close_err, OK);
+			CHECK_EQ(dir_access_created, 0);
+			CHECK_EQ(object_count_after, object_count_before);
+			CHECK_FALSE(temp_exists_after_close);
 			CHECK(_find_temp_library_files(test_dir, lib_filename).is_empty());
 		}
 
