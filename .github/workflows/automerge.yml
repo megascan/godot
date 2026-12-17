@@ -60,6 +60,7 @@ jobs:
       - name: Generate scoped GitHub App token (optional)
         id: app-token
         if: ${{ vars.AUTOMERGE_APP_ID != '' }}
+        continue-on-error: true
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ vars.AUTOMERGE_APP_ID }}
@@ -67,10 +68,26 @@ jobs:
 
       - name: Process staged wave automerge queue
         uses: actions/github-script@v7
+        env:
+          APP_ID_CONFIGURED: ${{ vars.AUTOMERGE_APP_ID != '' }}
+          APP_TOKEN_OUTCOME: ${{ steps.app-token.outcome }}
+          HAS_APP_TOKEN: ${{ steps.app-token.outputs.token != '' }}
         with:
           github-token: ${{ steps.app-token.outputs.token || github.token }}
           script: |
-            const { runAutomergeQueue } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/automerge.mjs`);
+            const { runAutomergeQueue, resolveAppTokenOrigin } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/automerge.mjs`);
             const dryRun = context.eventName === "workflow_dispatch" && context.payload.inputs?.dry_run === "true";
-            const actions = await runAutomergeQueue({ github, context, dryRun });
+            const { canTriggerCiOnBranchUpdate, appTokenError } = resolveAppTokenOrigin({
+              appIdConfigured: process.env.APP_ID_CONFIGURED === "true",
+              appTokenOutcome: process.env.APP_TOKEN_OUTCOME || "",
+              hasAppToken: process.env.HAS_APP_TOKEN === "true",
+            });
+            const actions = await runAutomergeQueue({
+              github,
+              context,
+              dryRun,
+              canTriggerCiOnBranchUpdate,
+              appTokenError,
+              logger: core,
+            });
             core.info(`Automerge queue summary: ${JSON.stringify(actions)}`);

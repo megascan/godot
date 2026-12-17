@@ -29,6 +29,67 @@ const PASSING_CHECK_CONCLUSIONS = new Set([
 ]);
 
 /**
+ * Emit a warning compatible with both @actions/core (`warning`) and console (`warn`).
+ * @param {any} logger
+ * @param {string} message
+ */
+function emitWarning(logger, message) {
+  if (typeof logger?.warning === "function") {
+    logger.warning(message);
+  } else if (typeof logger?.warn === "function") {
+    logger.warn(message);
+  } else {
+    console.warn(message);
+  }
+}
+
+/**
+ * Derive whether branch updates can trigger downstream CI workflows based on
+ * explicit GitHub App token origin metadata from the workflow step.
+ * Never logs or returns raw token values.
+ *
+ * @param {{ appIdConfigured?: boolean | string, appTokenOutcome?: string, hasAppToken?: boolean | string }} [origin]
+ * @returns {{ canTriggerCiOnBranchUpdate: boolean, appTokenError: string }}
+ */
+export function resolveAppTokenOrigin({
+  appIdConfigured = false,
+  appTokenOutcome = "",
+  hasAppToken = false,
+} = {}) {
+  const isAppIdConfigured = appIdConfigured === true || appIdConfigured === "true";
+  const hasToken = hasAppToken === true || hasAppToken === "true";
+  const outcome = String(appTokenOutcome || "").trim().toLowerCase();
+
+  if (isAppIdConfigured && hasToken && outcome === "success") {
+    return {
+      canTriggerCiOnBranchUpdate: true,
+      appTokenError: "",
+    };
+  }
+
+  if (!isAppIdConfigured) {
+    return {
+      canTriggerCiOnBranchUpdate: false,
+      appTokenError:
+        "Repository variable `vars.AUTOMERGE_APP_ID` is not configured; falling back to `GITHUB_TOKEN` cannot trigger downstream CI workflows on branch updates.",
+    };
+  }
+
+  if (outcome === "failure") {
+    return {
+      canTriggerCiOnBranchUpdate: false,
+      appTokenError:
+        "Failed to mint a GitHub App installation token (`actions/create-github-app-token` failed); check `vars.AUTOMERGE_APP_ID` and `secrets.AUTOMERGE_APP_PRIVATE_KEY`.",
+    };
+  }
+
+  return {
+    canTriggerCiOnBranchUpdate: false,
+    appTokenError: `Scoped GitHub App token was not generated (step outcome: \`${outcome || "unknown"}\`); refusing to update branch with \`GITHUB_TOKEN\`.`,
+  };
+}
+
+/**
  * Extract the lowest numeric wave from a PR's labels, or null if unlabeled.
  * @param {{ name?: string }[]} labels
  * @returns {number | null}
@@ -183,7 +244,7 @@ export async function evaluateReviews(reviews = [], options = {}) {
         unauthorizedApprovers.push(login);
       }
     } catch (err) {
-      logger.warn?.(`Failed to resolve repository permission for @${login}: ${err?.message || err}`);
+      emitWarning(logger, `Failed to resolve repository permission for @${login}: ${err?.message || err}`);
       permissionErrors.push(login);
     }
   }
@@ -433,12 +494,23 @@ async function maybeResumeAfterSynchronize(github, context, owner, repo, default
 /**
  * Process the staged wave auto-merge queue for a repository.
  *
- * @param {{ github: any, context: any, dryRun?: boolean, logger?: any, mergeablePollDelayMs?: number, maxIterations?: number }} options
+ * @param {{
+ *   github: any,
+ *   context: any,
+ *   dryRun?: boolean,
+ *   canTriggerCiOnBranchUpdate?: boolean,
+ *   appTokenError?: string,
+ *   logger?: any,
+ *   mergeablePollDelayMs?: number,
+ *   maxIterations?: number,
+ * }} options
  */
 export async function runAutomergeQueue({
   github,
   context,
   dryRun = false,
+  canTriggerCiOnBranchUpdate = false,
+  appTokenError = "",
   logger = console,
   mergeablePollDelayMs = 2000,
   maxIterations = 20,
@@ -577,6 +649,31 @@ export async function runAutomergeQueue({
     const behindBy = comparison?.data?.behind_by ?? 0;
 
     if (behindBy > 0 || pr.mergeable_state === "behind") {
+      if (!canTriggerCiOnBranchUpdate) {
+        const diagnostic =
+          appTokenError ||
+          "Missing verified GitHub App token (configure `vars.AUTOMERGE_APP_ID` and `secrets.AUTOMERGE_APP_PRIVATE_KEY`).";
+        const behindSummary =
+          behindBy > 0
+            ? `PR #${pr.number} is behind \`${defaultBranch}\` by ${behindBy} commit(s)`
+            : `PR #${pr.number} is behind \`${defaultBranch}\``;
+        const reason = [
+          `${behindSummary}, but auto-merge refused to update the branch because it is not running with a verified GitHub App token. Updating a PR branch with \`GITHUB_TOKEN\` suppresses downstream \`pull_request\` CI workflows and would stall the PR in \`waiting-checks\`.`,
+          "",
+          `- **Token status**: ${diagnostic}`,
+          `- **Immediate workaround**: Update the branch manually (click **Update branch** or rebase/merge \`${defaultBranch}\` and push) so CI runs on the new commit.`,
+          "- **Permanent fix**: Configure repository variable `AUTOMERGE_APP_ID` and secret `AUTOMERGE_APP_PRIVATE_KEY` for a GitHub App with `contents: write` and `pull-requests: write` permissions.",
+        ].join("\n");
+        emitWarning(
+          logger,
+          `Refusing to call pulls.updateBranch for PR #${pr.number} without a verified GitHub App token: ${diagnostic}`,
+        );
+        await blockPullRequest(github, owner, repo, pr.number, reason, [], { dryRun, logger });
+        actionsTaken.push({ pr: pr.number, action: "blocked-missing-app-token", reason: diagnostic });
+        if (dryRun) break;
+        continue;
+      }
+
       logger.info(`PR #${pr.number} is behind ${defaultBranch} by ${behindBy} commit(s); updating branch.`);
       if (dryRun) {
         actionsTaken.push({ pr: pr.number, action: "dry-run-update-branch" });
