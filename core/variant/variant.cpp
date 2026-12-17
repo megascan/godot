@@ -2103,9 +2103,10 @@ Variant::operator Signal() const {
 template <typename DA, typename SA>
 inline DA _convert_array(const SA &p_array) {
 	DA da;
-	da.resize(p_array.size());
+	const int size = p_array.size();
+	da.resize(size);
 
-	for (int i = 0; i < p_array.size(); i++) {
+	for (int i = 0; i < size; i++) {
 		da.set(i, Variant(p_array.get(i)));
 	}
 
@@ -2116,7 +2117,7 @@ template <typename DA>
 inline DA _convert_array_from_variant(const Variant &p_variant) {
 	switch (p_variant.get_type()) {
 		case Variant::ARRAY: {
-			return _convert_array<DA, Array>(p_variant.operator Array());
+			return _convert_array<DA, Array>(p_variant.operator Array().duplicate(false));
 		}
 		case Variant::PACKED_BYTE_ARRAY: {
 			return _convert_array<DA, PackedByteArray>(p_variant.operator PackedByteArray());
@@ -2245,7 +2246,7 @@ Variant::operator PackedVector4Array() const {
 /* helpers */
 
 Variant::operator Vector<::RID>() const {
-	Array va = operator Array();
+	Array va = operator Array().duplicate(false);
 	Vector<::RID> rids;
 	rids.resize(va.size());
 	for (int i = 0; i < rids.size(); i++) {

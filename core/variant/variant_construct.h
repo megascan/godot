@@ -635,6 +635,14 @@ public:
 
 template <typename T>
 class VariantConstructorFromArray {
+	static _FORCE_INLINE_ void _copy_from_array(const Array &p_src_arr, T &r_dst_arr) {
+		int size = p_src_arr.size();
+		r_dst_arr.resize(size);
+		for (int i = 0; i < size; i++) {
+			r_dst_arr.write[i] = p_src_arr[i];
+		}
+	}
+
 public:
 	static void construct(Variant &r_ret, const Variant **p_args, Callable::CallError &r_error) {
 		if (p_args[0]->get_type() != Variant::ARRAY) {
@@ -648,10 +656,10 @@ public:
 		const Array &src_arr = VariantInternalAccessor<Array>::get(p_args[0]);
 		T &dst_arr = VariantInternalAccessor<T>::get(&r_ret);
 
-		int size = src_arr.size();
-		dst_arr.resize(size);
-		for (int i = 0; i < size; i++) {
-			dst_arr.write[i] = src_arr[i];
+		if constexpr (std::is_same_v<T, PackedStringArray>) {
+			_copy_from_array(src_arr.duplicate(false), dst_arr);
+		} else {
+			_copy_from_array(src_arr, dst_arr);
 		}
 	}
 
@@ -660,20 +668,20 @@ public:
 		const Array &src_arr = VariantInternalAccessor<Array>::get(p_args[0]);
 		T &dst_arr = VariantInternalAccessor<T>::get(r_ret);
 
-		int size = src_arr.size();
-		dst_arr.resize(size);
-		for (int i = 0; i < size; i++) {
-			dst_arr.write[i] = src_arr[i];
+		if constexpr (std::is_same_v<T, PackedStringArray>) {
+			_copy_from_array(src_arr.duplicate(false), dst_arr);
+		} else {
+			_copy_from_array(src_arr, dst_arr);
 		}
 	}
 	static void ptr_construct(void *p_base, const void **p_args) {
 		Array src_arr = PtrToArg<Array>::convert(p_args[0]);
 		T dst_arr;
 
-		int size = src_arr.size();
-		dst_arr.resize(size);
-		for (int i = 0; i < size; i++) {
-			dst_arr.write[i] = src_arr[i];
+		if constexpr (std::is_same_v<T, PackedStringArray>) {
+			_copy_from_array(src_arr.duplicate(false), dst_arr);
+		} else {
+			_copy_from_array(src_arr, dst_arr);
 		}
 
 		PtrConstruct<T>::construct(dst_arr, p_base);
