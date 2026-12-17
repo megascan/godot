@@ -33,8 +33,10 @@
 TEST_FORCE_LINK(test_json)
 
 #include "core/io/json.h"
+#include "core/os/thread.h"
 #include "core/variant/typed_array.h"
 
+#include <atomic>
 #include <cfloat> // DBL_MAX
 
 namespace TestJSON {
@@ -153,6 +155,114 @@ TEST_CASE("[JSON] Stringify dictionaries") {
 	CHECK(JSON::stringify(max_recursion_dictionary).contains("{...:...}"));
 	ERR_PRINT_ON
 }
+
+#ifdef THREADS_ENABLED
+TEST_CASE("[JSON] Stringify read-only containers concurrently") {
+	Array ro_array;
+	ro_array.push_back("alpha");
+	ro_array.push_back("beta");
+	ro_array.push_back(42);
+	ro_array.push_back(true);
+	ro_array.make_read_only();
+	const String expected_array = "[\"alpha\",\"beta\",42,true]";
+
+	Dictionary ro_dict;
+	ro_dict["first"] = "one";
+	ro_dict["second"] = "two";
+	ro_dict["count"] = 3;
+	ro_dict["flag"] = false;
+	ro_dict.make_read_only();
+	const String expected_dict = "{\"count\":3,\"first\":\"one\",\"flag\":false,\"second\":\"two\"}";
+
+	Array nested_child_array;
+	nested_child_array.push_back("nested_a");
+	nested_child_array.push_back("nested_b");
+	nested_child_array.make_read_only();
+
+	Dictionary nested_child_dict;
+	nested_child_dict["inner_key"] = "inner_val";
+	nested_child_dict["num"] = 7;
+	nested_child_dict.make_read_only();
+
+	Dictionary ro_nested;
+	ro_nested["items"] = nested_child_array;
+	ro_nested["meta"] = nested_child_dict;
+	ro_nested["title"] = "shared";
+	ro_nested.make_read_only();
+	const String expected_nested = "{\"items\":[\"nested_a\",\"nested_b\"],\"meta\":{\"inner_key\":\"inner_val\",\"num\":7},\"title\":\"shared\"}";
+
+	constexpr int THREAD_COUNT = 8;
+	constexpr int ITERATIONS = 200;
+
+	struct WorkerContext {
+		const Array *ro_array = nullptr;
+		const Dictionary *ro_dict = nullptr;
+		const Dictionary *ro_nested = nullptr;
+		const String *expected_array = nullptr;
+		const String *expected_dict = nullptr;
+		const String *expected_nested = nullptr;
+		std::atomic<int> ready_count{ 0 };
+		bool matched[THREAD_COUNT] = {};
+	};
+
+	struct WorkerArg {
+		WorkerContext *ctx = nullptr;
+		int index = 0;
+	};
+
+	WorkerContext ctx;
+	ctx.ro_array = &ro_array;
+	ctx.ro_dict = &ro_dict;
+	ctx.ro_nested = &ro_nested;
+	ctx.expected_array = &expected_array;
+	ctx.expected_dict = &expected_dict;
+	ctx.expected_nested = &expected_nested;
+
+	Thread threads[THREAD_COUNT];
+	WorkerArg args[THREAD_COUNT];
+
+	for (int i = 0; i < THREAD_COUNT; i++) {
+		args[i].ctx = &ctx;
+		args[i].index = i;
+		threads[i].start(
+				[](void *p_userdata) {
+					WorkerArg *arg = static_cast<WorkerArg *>(p_userdata);
+					WorkerContext *c = arg->ctx;
+
+					c->ready_count.fetch_add(1, std::memory_order_acq_rel);
+					while (c->ready_count.load(std::memory_order_acquire) < THREAD_COUNT) {
+						Thread::yield();
+					}
+
+					bool all_ok = true;
+					for (int iter = 0; iter < ITERATIONS; iter++) {
+						if (JSON::stringify(*c->ro_array) != *c->expected_array) {
+							all_ok = false;
+							break;
+						}
+						if (JSON::stringify(*c->ro_dict) != *c->expected_dict) {
+							all_ok = false;
+							break;
+						}
+						if (JSON::stringify(*c->ro_nested) != *c->expected_nested) {
+							all_ok = false;
+							break;
+						}
+					}
+					c->matched[arg->index] = all_ok;
+				},
+				&args[i]);
+	}
+
+	for (int i = 0; i < THREAD_COUNT; i++) {
+		threads[i].wait_to_finish();
+	}
+
+	for (int i = 0; i < THREAD_COUNT; i++) {
+		CHECK_MESSAGE(ctx.matched[i], vformat("Thread %d should stringify shared read-only containers without data races.", i));
+	}
+}
+#endif // THREADS_ENABLED
 
 // NOTE: The current JSON parser accepts many non-conformant strings such as
 // single-quoted strings, duplicate commas and trailing commas.
