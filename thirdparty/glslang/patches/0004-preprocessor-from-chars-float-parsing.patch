@@ -1,0 +1,87 @@
+diff --git a/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.cpp b/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.cpp
+index f27204bc4a..149421bfd4 100644
+--- a/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.cpp
++++ b/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.cpp
+@@ -78,10 +78,13 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ \****************************************************************************/
+ 
+ #include <cstdlib>
+-#include <locale>
+ 
+ #include "PpContext.h"
+ 
++#if !GLSLANG_PP_USE_FROM_CHARS
++#include <locale>
++#endif
++
+ namespace glslang {
+ 
+ TPpContext::TPpContext(TParseContextBase& pc, const std::string& rootFileName, TShader::Includer& inclr) :
+@@ -96,7 +99,9 @@ TPpContext::TPpContext(TParseContextBase& pc, const std::string& rootFileName, T
+         elseSeen[elsetracker] = false;
+     elsetracker = 0;
+ 
++#if !GLSLANG_PP_USE_FROM_CHARS
+     strtodStream.imbue(std::locale::classic());
++#endif
+ }
+ 
+ TPpContext::~TPpContext()
+diff --git a/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.h b/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.h
+index 88b0d62dde..9c81425bd4 100644
+--- a/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.h
++++ b/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpContext.h
+@@ -79,10 +79,19 @@ NVIDIA HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #ifndef PPCONTEXT_H
+ #define PPCONTEXT_H
+ 
++#include <charconv>
+ #include <stack>
+ #include <unordered_map>
+ #include <sstream>
+ 
++#ifndef GLSLANG_PP_USE_FROM_CHARS
++#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
++#define GLSLANG_PP_USE_FROM_CHARS 1
++#else
++#define GLSLANG_PP_USE_FROM_CHARS 0
++#endif
++#endif
++
+ #include "../ParseHelper.h"
+ #include "PpTokens.h"
+ 
+@@ -754,7 +763,9 @@ protected:
+     std::stack<TShader::Includer::IncludeResult*> includeStack;
+     std::string currentSourceFile;
+ 
++#if !GLSLANG_PP_USE_FROM_CHARS
+     std::istringstream strtodStream;
++#endif
+     bool disableEscapeSequences;
+     // True if we're skipping a section enclosed by #if/#ifdef/#elif/#else which was evaluated to
+     // be inactive, e.g. #if 0
+diff --git a/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpScanner.cpp b/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpScanner.cpp
+index 7f74d6d72b..1986188ec4 100644
+--- a/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpScanner.cpp
++++ b/thirdparty/glslang/glslang/MachineIndependent/preprocessor/PpScanner.cpp
+@@ -342,10 +342,18 @@ int TPpContext::lFloatConst(int len, int ch, TPpToken* ppToken)
+             numstr.pop_back();
+ 
+         // use platform library
++#if GLSLANG_PP_USE_FROM_CHARS
++        const char* first = numstr.data();
++        const char* last = first + numstr.size();
++        const auto res = std::from_chars(first, last, ppToken->dval);
++        const bool parseFailed = res.ec != std::errc() || res.ptr != last;
++#else
+         strtodStream.clear();
+         strtodStream.str(numstr.c_str());
+         strtodStream >> ppToken->dval;
+-        if (strtodStream.fail()) {
++        const bool parseFailed = strtodStream.fail();
++#endif
++        if (parseFailed) {
+             // Assume failure combined with a large exponent was overflow, in
+             // an attempt to set INF.
+             if (!negativeExponent && exponent + numWholeNumberDigits > 300)

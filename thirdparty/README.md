@@ -442,6 +442,7 @@ Patches:
 - `0001-apple-disable-absolute-paths.patch` ([GH-92010](https://github.com/godotengine/godot/pull/92010))
 - `0002-apple-m1-msaa-fix.patch` ([GH-116225](https://github.com/godotengine/godot/pull/116225))
 - `0003-preprocessor-token-name-memcpy.patch` ([GH-123319](https://github.com/godotengine/godot/pull/123319))
+- `0004-preprocessor-from-chars-float-parsing.patch` ([GH-125036](https://github.com/godotengine/godot/issues/125036))
 
 
 ## graphite
