@@ -298,8 +298,13 @@ void RasterizerCanvasGLES3::canvas_render_items(RID p_to_render_target, Item *p_
 #else
 		// On Desktop and mobile we map the memory without synchronizing for maximum speed.
 		void *ubo = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(LightUniform) * light_count, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-		memcpy(ubo, state.light_uniforms, sizeof(LightUniform) * light_count);
-		glUnmapBuffer(GL_UNIFORM_BUFFER);
+		if (ubo != nullptr) {
+			memcpy(ubo, state.light_uniforms, sizeof(LightUniform) * light_count);
+			glUnmapBuffer(GL_UNIFORM_BUFFER);
+		} else {
+			ERR_PRINT("Failed to map light uniform buffer.");
+			glBindBuffer(GL_UNIFORM_BUFFER, 0);
+		}
 #endif
 
 		GLuint texture_atlas = texture_storage->texture_atlas_get_texture();
@@ -667,15 +672,26 @@ void RasterizerCanvasGLES3::_render_items(RID p_to_render_target, int p_item_cou
 	}
 
 	// Copy over all data needed for rendering.
-	glBindBuffer(GL_ARRAY_BUFFER, state.canvas_instance_data_buffers[state.current_data_buffer_index].instance_buffers[state.current_instance_buffer_index]);
+	if (index > 0) {
+		glBindBuffer(GL_ARRAY_BUFFER, state.canvas_instance_data_buffers[state.current_data_buffer_index].instance_buffers[state.current_instance_buffer_index]);
 #ifdef WEB_ENABLED
-	glBufferSubData(GL_ARRAY_BUFFER, state.last_item_index * sizeof(InstanceData), sizeof(InstanceData) * index, state.instance_data_array);
+		glBufferSubData(GL_ARRAY_BUFFER, state.last_item_index * sizeof(InstanceData), sizeof(InstanceData) * index, state.instance_data_array);
 #else
-	// On Desktop and mobile we map the memory without synchronizing for maximum speed.
-	void *buffer = glMapBufferRange(GL_ARRAY_BUFFER, state.last_item_index * sizeof(InstanceData), index * sizeof(InstanceData), GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-	memcpy(buffer, state.instance_data_array, index * sizeof(InstanceData));
-	glUnmapBuffer(GL_ARRAY_BUFFER);
+		// On Desktop and mobile we map the memory without synchronizing for maximum speed.
+		void *buffer = glMapBufferRange(GL_ARRAY_BUFFER, state.last_item_index * sizeof(InstanceData), index * sizeof(InstanceData), GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+		if (buffer != nullptr) {
+			memcpy(buffer, state.instance_data_array, index * sizeof(InstanceData));
+			glUnmapBuffer(GL_ARRAY_BUFFER);
+		} else {
+			ERR_PRINT("Failed to map canvas instance buffer.");
+			glBindBuffer(GL_ARRAY_BUFFER, 0);
+			glDisable(GL_SCISSOR_TEST);
+			state.current_batch_index = 0;
+			state.canvas_instance_batches.clear();
+			return;
+		}
 #endif
+	}
 
 	glDisable(GL_SCISSOR_TEST);
 	current_clip = nullptr;
@@ -1556,8 +1572,18 @@ void RasterizerCanvasGLES3::_add_to_batch(uint32_t &r_index, bool &r_batch_broke
 #else
 		// On Desktop and mobile we map the memory without synchronizing for maximum speed.
 		void *buffer = glMapBufferRange(GL_ARRAY_BUFFER, state.last_item_index * sizeof(InstanceData), r_index * sizeof(InstanceData), GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-		memcpy(buffer, state.instance_data_array, r_index * sizeof(InstanceData));
-		glUnmapBuffer(GL_ARRAY_BUFFER);
+		if (buffer != nullptr) {
+			memcpy(buffer, state.instance_data_array, r_index * sizeof(InstanceData));
+			glUnmapBuffer(GL_ARRAY_BUFFER);
+		} else {
+			ERR_PRINT("Failed to map canvas instance buffer.");
+			glBindBuffer(GL_ARRAY_BUFFER, 0);
+			for (uint32_t i = 0; i <= state.current_batch_index; i++) {
+				if (state.canvas_instance_batches[i].instance_buffer_index == state.current_instance_buffer_index) {
+					state.canvas_instance_batches[i].instance_count = 0;
+				}
+			}
+		}
 #endif
 		_allocate_instance_buffer();
 		r_index = 0;
@@ -1565,6 +1591,7 @@ void RasterizerCanvasGLES3::_add_to_batch(uint32_t &r_index, bool &r_batch_broke
 		r_batch_broken = false; // Force a new batch to be created
 		_new_batch(r_batch_broken);
 		state.canvas_instance_batches[state.current_batch_index].start = 0;
+		state.canvas_instance_batches[state.current_batch_index].instance_buffer_index = state.current_instance_buffer_index;
 	}
 }
 
