@@ -427,9 +427,18 @@ void RenderingServerDefault::_thread_loop() {
 
 /* INTERPOLATION */
 
-void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
+void RenderingServerDefault::_set_physics_interpolation_enabled(bool p_enabled) {
 	RSG::canvas->set_physics_interpolation_enabled(p_enabled);
 	RSG::scene->set_physics_interpolation_enabled(p_enabled);
+}
+
+void RenderingServerDefault::set_physics_interpolation_enabled(bool p_enabled) {
+	if (Thread::get_caller_id() == server_thread) {
+		command_queue.flush_if_pending();
+		_set_physics_interpolation_enabled(p_enabled);
+	} else {
+		command_queue.push(this, &RenderingServerDefault::_set_physics_interpolation_enabled, p_enabled);
+	}
 }
 
 /* EVENT QUEUING */
@@ -454,13 +463,31 @@ void RenderingServerDefault::draw(bool p_present, double frame_step) {
 	}
 }
 
-void RenderingServerDefault::tick() {
+void RenderingServerDefault::_tick() {
 	RSG::canvas->tick();
 	RSG::scene->tick();
 }
 
-void RenderingServerDefault::pre_draw(bool p_will_draw) {
+void RenderingServerDefault::tick() {
+	if (Thread::get_caller_id() == server_thread) {
+		command_queue.flush_if_pending();
+		_tick();
+	} else {
+		command_queue.push(this, &RenderingServerDefault::_tick);
+	}
+}
+
+void RenderingServerDefault::_pre_draw(bool p_will_draw) {
 	RSG::scene->pre_draw(p_will_draw);
+}
+
+void RenderingServerDefault::pre_draw(bool p_will_draw) {
+	if (Thread::get_caller_id() == server_thread) {
+		command_queue.flush_if_pending();
+		_pre_draw(p_will_draw);
+	} else {
+		command_queue.push(this, &RenderingServerDefault::_pre_draw, p_will_draw);
+	}
 }
 
 void RenderingServerDefault::_call_on_render_thread(const Callable &p_callable) {
