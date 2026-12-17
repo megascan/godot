@@ -1,6 +1,9 @@
 name: PR Verify (Static Checks & Linux Unit Tests)
 
 on:
+  push:
+    branches:
+      - master
   pull_request:
     branches:
       - master
@@ -28,7 +31,7 @@ jobs:
   linux-unit-tests:
     name: Linux unit tests
     needs: static-checks
-    if: needs.static-checks.outputs.sources-changed == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.static-checks.outputs.sources-changed == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -51,6 +54,11 @@ jobs:
       - name: Setup Python and SCons
         uses: ./.github/actions/godot-deps
 
+      - name: Install mold linker
+        uses: rui314/setup-mold@v1
+        with:
+          make-default: false
+
       - name: Build Linux editor with unit tests
         uses: ./.github/actions/godot-build
         with:
@@ -63,6 +71,7 @@ jobs:
             module_mono_enabled=no
             accesskit=no
             scu_build=yes
+            linker=mold
 
       - name: Save Godot build cache
         uses: ./.github/actions/godot-cache-save
@@ -74,16 +83,37 @@ jobs:
         env:
           TEST_FILTER: ${{ inputs.test-filter || '' }}
         run: |
+          set -o pipefail
           BIN=$(ls -1 ./bin/godot.linuxbsd.editor.* | grep -v '\.debugsymbols$' | head -n 1)
           if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
             echo "Error: Built Godot binary not found in ./bin/"
             ls -la ./bin/ || true
             exit 1
           fi
+          mkdir -p test-results
           "$BIN" --version
           "$BIN" --help
+          TEST_ARGS=(--headless --test --force-colors)
+          JUNIT_ARGS=(--headless --test --reporters=junit --out=test-results/unit-tests.xml)
           if [ -n "$TEST_FILTER" ]; then
-            "$BIN" --headless --test --force-colors --tc="$TEST_FILTER"
-          else
-            "$BIN" --headless --test --force-colors
+            TEST_ARGS+=(--tc="$TEST_FILTER")
+            JUNIT_ARGS+=(--tc="$TEST_FILTER")
           fi
+          set +e
+          "$BIN" "${TEST_ARGS[@]}" 2>&1 | tee test-results/unit-tests.log
+          TEST_STATUS=$?
+          set -e
+          if [ "$TEST_STATUS" -ne 0 ]; then
+            echo "Unit tests failed with exit code $TEST_STATUS; generating JUnit XML report..."
+            "$BIN" "${JUNIT_ARGS[@]}" || true
+            exit "$TEST_STATUS"
+          fi
+
+      - name: Upload unit test failure report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-unit-test-results
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 14
