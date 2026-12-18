@@ -101,7 +101,7 @@ void store_color(uvec2 group_thread_id, vec3 color) {
 	tile_color[group_thread_id.x][group_thread_id.y] = color;
 }
 
-float load_depth(uvec2 group_thread_id) {
+float load_depth(ivec2 group_thread_id) {
 	group_thread_id += kBorderSize;
 	return tile_depth[group_thread_id.x][group_thread_id.y];
 }
@@ -142,32 +142,33 @@ void populate_group_shared_memory(uvec2 group_id, uint group_index) {
 								VELOCITY
 ------------------------------------------------------------------------------*/
 
-void depth_test_min(uvec2 pos, inout float min_depth, inout uvec2 min_pos) {
+void depth_test_max(ivec2 pos, inout float max_depth, inout ivec2 max_pos) {
 	float depth = load_depth(pos);
 
-	if (depth < min_depth) {
-		min_depth = depth;
-		min_pos = pos;
+	if (depth > max_depth) {
+		max_depth = depth;
+		max_pos = pos;
 	}
 }
 
 // Returns velocity with closest depth (3x3 neighborhood)
-void get_closest_pixel_velocity_3x3(in uvec2 group_pos, uvec2 group_top_left, out vec2 velocity) {
-	float min_depth = 1.0;
-	uvec2 min_pos = group_pos;
+void get_closest_pixel_velocity_3x3(in ivec2 group_pos, ivec2 group_top_left, out vec2 velocity) {
+	float max_depth = 0.0;
+	ivec2 max_pos = group_pos;
 
-	depth_test_min(group_pos + kOffsets3x3[0], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[1], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[2], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[3], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[4], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[5], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[6], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[7], min_depth, min_pos);
-	depth_test_min(group_pos + kOffsets3x3[8], min_depth, min_pos);
+	depth_test_max(group_pos + kOffsets3x3[0], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[1], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[2], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[3], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[4], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[5], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[6], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[7], max_depth, max_pos);
+	depth_test_max(group_pos + kOffsets3x3[8], max_depth, max_pos);
 
 	// Velocity out
-	velocity = imageLoad(velocity_buffer, ivec2(group_top_left + min_pos)).xy;
+	ivec2 velocity_pos = clamp(group_top_left + max_pos, ivec2(0), ivec2(params.resolution) - ivec2(1));
+	velocity = imageLoad(velocity_buffer, velocity_pos).xy;
 }
 
 /*------------------------------------------------------------------------------
@@ -311,7 +312,7 @@ float get_factor_disocclusion(vec2 uv_reprojected, vec2 velocity) {
 	return clamp(disocclusion * DISOCCLUSION_SCALE, 0.0, 1.0);
 }
 
-vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_screen, vec2 uv, sampler2D tex_history) {
+vec3 temporal_antialiasing(ivec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_screen, vec2 uv, sampler2D tex_history) {
 	// Get the velocity of the current pixel
 	vec2 velocity = imageLoad(velocity_buffer, ivec2(pos_screen)).xy;
 
@@ -326,7 +327,7 @@ vec3 temporal_antialiasing(uvec2 pos_group_top_left, uvec2 pos_group, uvec2 pos_
 
 	// Clip history to the neighbourhood of the current sample (fixes a lot of the ghosting).
 	vec2 velocity_closest = vec2(0.0); // This is best done by using the velocity with the closest depth.
-	get_closest_pixel_velocity_3x3(pos_group, pos_group_top_left, velocity_closest);
+	get_closest_pixel_velocity_3x3(ivec2(pos_group), pos_group_top_left, velocity_closest);
 	color_history = clip_history_3x3(pos_group, color_history, velocity_closest);
 
 	// Compute blend factor
@@ -376,7 +377,7 @@ void main() {
 	}
 
 	const uvec2 pos_group = gl_LocalInvocationID.xy;
-	const uvec2 pos_group_top_left = gl_WorkGroupID.xy * kGroupSize - kBorderSize;
+	const ivec2 pos_group_top_left = ivec2(gl_WorkGroupID.xy) * kGroupSize;
 	const uvec2 pos_screen = gl_GlobalInvocationID.xy;
 	const vec2 uv = (gl_GlobalInvocationID.xy + 0.5f) / params.resolution;
 
