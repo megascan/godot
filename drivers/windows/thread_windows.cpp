@@ -32,6 +32,7 @@
 
 #include "thread_windows.h"
 
+#include "core/error/error_macros.h"
 #include "core/os/thread.h"
 #include "core/string/ustring.h"
 
@@ -49,10 +50,32 @@ static Error set_name(const String &p_name) {
 	return SUCCEEDED(res) ? OK : ERR_INVALID_PARAMETER;
 }
 
+static void set_priority(Thread::Priority p_priority) {
+	int priority = THREAD_PRIORITY_NORMAL;
+	switch (p_priority) {
+		case Thread::PRIORITY_LOW:
+			priority = THREAD_PRIORITY_BELOW_NORMAL;
+			break;
+		case Thread::PRIORITY_NORMAL:
+			priority = THREAD_PRIORITY_NORMAL;
+			break;
+		case Thread::PRIORITY_HIGH:
+			priority = THREAD_PRIORITY_ABOVE_NORMAL;
+			break;
+		default:
+			ERR_PRINT("Invalid thread priority: " + itos(p_priority) + ".");
+			break;
+	}
+
+	if (SetThreadPriority(GetCurrentThread(), priority) == 0) {
+		WARN_PRINT("Failed to set thread priority (error " + itos(static_cast<int64_t>(GetLastError())) + ").");
+	}
+}
+
 void init_thread_win() {
 	w10_SetThreadDescription = (SetThreadDescriptionPtr)(void *)GetProcAddress(LoadLibraryW(L"kernel32.dll"), "SetThreadDescription");
 
-	Thread::_set_platform_functions({ set_name });
+	Thread::_set_platform_functions({ set_name, set_priority });
 }
 
 #endif // WINDOWS_ENABLED
