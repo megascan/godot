@@ -474,6 +474,161 @@ TEST_CASE("[Image] Custom mipmaps") {
 	}
 }
 
+TEST_CASE("[Image] Mipmap alpha-test coverage preservation") {
+	const float threshold = 0.5f;
+
+	auto clone_image = [](const Ref<Image> &p_src) {
+		Ref<Image> copy = memnew(Image());
+		copy->copy_internals_from(p_src);
+		return copy;
+	};
+
+	auto check_mipmaps_equal = [](const Ref<Image> &p_a, const Ref<Image> &p_b, bool p_flip_x, bool p_flip_y) {
+		REQUIRE(p_a->has_mipmaps());
+		REQUIRE(p_b->has_mipmaps());
+		REQUIRE(p_a->get_mipmap_count() == p_b->get_mipmap_count());
+
+		for (int mip = 1; mip <= p_a->get_mipmap_count(); mip++) {
+			Ref<Image> mip_a = p_a->get_image_from_mipmap(mip);
+			Ref<Image> mip_b = p_b->get_image_from_mipmap(mip);
+			if (p_flip_x) {
+				mip_b->flip_x();
+			}
+			if (p_flip_y) {
+				mip_b->flip_y();
+			}
+
+			REQUIRE(mip_a->get_width() == mip_b->get_width());
+			REQUIRE(mip_a->get_height() == mip_b->get_height());
+			for (int y = 0; y < mip_a->get_height(); y++) {
+				for (int x = 0; x < mip_a->get_width(); x++) {
+					CHECK_MESSAGE(
+							Math::is_equal_approx(mip_a->get_pixel(x, y).a, mip_b->get_pixel(x, y).a, 0.01f),
+							vformat("Mip %d alpha mismatch at (%d, %d).", mip, x, y));
+				}
+			}
+		}
+	};
+
+	SUBCASE("Horizontal and vertical flip symmetry on asymmetric cutout pattern") {
+		Ref<Image> base = memnew(Image(8, 8, false, Image::FORMAT_RGBA8));
+		base->fill(Color(1.0f, 1.0f, 1.0f, 0.0f));
+
+		// Asymmetric cutout with opaque and semi-transparent texels touching edges and bottom rows.
+		for (int x = 1; x < 7; x++) {
+			base->set_pixel(x, 6, Color(1.0f, 1.0f, 1.0f, 1.0f));
+		}
+		for (int x = 2; x < 8; x++) {
+			base->set_pixel(x, 7, Color(1.0f, 1.0f, 1.0f, 1.0f));
+		}
+		for (int y = 2; y < 7; y++) {
+			base->set_pixel(5, y, Color(1.0f, 1.0f, 1.0f, 1.0f));
+		}
+		base->set_pixel(4, 3, Color(1.0f, 1.0f, 1.0f, 0.75f));
+		base->set_pixel(6, 5, Color(1.0f, 1.0f, 1.0f, 0.6f));
+		base->set_pixel(0, 7, Color(1.0f, 1.0f, 1.0f, 0.8f));
+
+		Ref<Image> flipped_x = clone_image(base);
+		flipped_x->flip_x();
+
+		Ref<Image> flipped_y = clone_image(base);
+		flipped_y->flip_y();
+
+		REQUIRE(base->generate_mipmaps(false, true, threshold) == OK);
+		REQUIRE(flipped_x->generate_mipmaps(false, true, threshold) == OK);
+		REQUIRE(flipped_y->generate_mipmaps(false, true, threshold) == OK);
+
+		check_mipmaps_equal(base, flipped_x, true, false);
+		check_mipmaps_equal(base, flipped_y, false, true);
+	}
+
+	SUBCASE("Bottom-row opaque pattern matches top-row opaque pattern") {
+		for (int size : { 4, 8 }) {
+			Ref<Image> top_row = memnew(Image(size, size, false, Image::FORMAT_RGBA8));
+			Ref<Image> bottom_row = memnew(Image(size, size, false, Image::FORMAT_RGBA8));
+			top_row->fill(Color(1.0f, 1.0f, 1.0f, 0.0f));
+			bottom_row->fill(Color(1.0f, 1.0f, 1.0f, 0.0f));
+
+			for (int x = 0; x < size; x++) {
+				top_row->set_pixel(x, 0, Color(1.0f, 1.0f, 1.0f, 1.0f));
+				bottom_row->set_pixel(x, size - 1, Color(1.0f, 1.0f, 1.0f, 1.0f));
+			}
+
+			REQUIRE(top_row->generate_mipmaps(false, true, threshold) == OK);
+			REQUIRE(bottom_row->generate_mipmaps(false, true, threshold) == OK);
+
+			check_mipmaps_equal(top_row, bottom_row, false, true);
+
+			Ref<Image> bottom_mip1 = bottom_row->get_image_from_mipmap(1);
+			for (int x = 0; x < bottom_mip1->get_width(); x++) {
+				CHECK_MESSAGE(
+						bottom_mip1->get_pixel(x, bottom_mip1->get_height() - 1).a > threshold,
+						vformat("Size %d mip 1 bottom row should preserve alpha above threshold at x=%d.", size, x));
+			}
+		}
+	}
+
+	SUBCASE("Non-square images preserve flip symmetry") {
+		const Vector2i dimensions[] = { Vector2i(8, 4), Vector2i(4, 8) };
+		for (const Vector2i &dim : dimensions) {
+			Ref<Image> base = memnew(Image(dim.x, dim.y, false, Image::FORMAT_RGBA8));
+			base->fill(Color(1.0f, 1.0f, 1.0f, 0.0f));
+
+			for (int x = 0; x < dim.x; x++) {
+				base->set_pixel(x, dim.y - 1, Color(1.0f, 1.0f, 1.0f, 1.0f));
+			}
+			for (int y = dim.y / 2; y < dim.y; y++) {
+				base->set_pixel(dim.x - 1, y, Color(1.0f, 1.0f, 1.0f, 1.0f));
+			}
+			base->set_pixel(1, dim.y - 2, Color(1.0f, 1.0f, 1.0f, 0.75f));
+
+			Ref<Image> flipped_x = clone_image(base);
+			flipped_x->flip_x();
+
+			Ref<Image> flipped_y = clone_image(base);
+			flipped_y->flip_y();
+
+			REQUIRE(base->generate_mipmaps(false, true, threshold) == OK);
+			REQUIRE(flipped_x->generate_mipmaps(false, true, threshold) == OK);
+			REQUIRE(flipped_y->generate_mipmaps(false, true, threshold) == OK);
+
+			check_mipmaps_equal(base, flipped_x, true, false);
+			check_mipmaps_equal(base, flipped_y, false, true);
+		}
+	}
+
+	SUBCASE("1px-dimension images stay in bounds and preserve symmetry") {
+		Ref<Image> tall = memnew(Image(1, 8, false, Image::FORMAT_RGBA8));
+		tall->fill(Color(1.0f, 1.0f, 1.0f, 0.0f));
+		tall->set_pixel(0, 6, Color(1.0f, 1.0f, 1.0f, 1.0f));
+		tall->set_pixel(0, 7, Color(1.0f, 1.0f, 1.0f, 1.0f));
+
+		Ref<Image> tall_flipped = clone_image(tall);
+		tall_flipped->flip_y();
+
+		REQUIRE(tall->generate_mipmaps(false, true, threshold) == OK);
+		REQUIRE(tall_flipped->generate_mipmaps(false, true, threshold) == OK);
+		check_mipmaps_equal(tall, tall_flipped, false, true);
+
+		Ref<Image> wide = memnew(Image(8, 1, false, Image::FORMAT_RGBA8));
+		wide->fill(Color(1.0f, 1.0f, 1.0f, 0.0f));
+		wide->set_pixel(6, 0, Color(1.0f, 1.0f, 1.0f, 1.0f));
+		wide->set_pixel(7, 0, Color(1.0f, 1.0f, 1.0f, 1.0f));
+
+		Ref<Image> wide_flipped = clone_image(wide);
+		wide_flipped->flip_x();
+
+		REQUIRE(wide->generate_mipmaps(false, true, threshold) == OK);
+		REQUIRE(wide_flipped->generate_mipmaps(false, true, threshold) == OK);
+		check_mipmaps_equal(wide, wide_flipped, true, false);
+
+		Ref<Image> single = memnew(Image(1, 1, false, Image::FORMAT_RGBA8));
+		single->set_pixel(0, 0, Color(1.0f, 1.0f, 1.0f, 1.0f));
+		REQUIRE(single->generate_mipmaps(false, true, threshold) == OK);
+		CHECK(single->get_pixel(0, 0).a == doctest::Approx(1.0f));
+	}
+}
+
 TEST_CASE("[Image] Linear and sRGB conversion of half-float formats") {
 	const Color linear = Color(0.5, 0.5, 0.5);
 	const Color srgb = linear.linear_to_srgb();
